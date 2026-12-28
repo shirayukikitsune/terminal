@@ -1281,7 +1281,7 @@ func buildIndicator(
 		badges = append(badges, tabplugin.IndicatorBadge{
 			ID:      "usage",
 			Icon:    "coins",
-			Label:   formatCost(totalCost),
+			Label:   tabplugin.FormatCost(totalCost),
 			Tone:    tabplugin.BadgeToneNeutral,
 			Tooltip: usageDetail,
 		})
@@ -1289,7 +1289,7 @@ func buildIndicator(
 		badges = append(badges, tabplugin.IndicatorBadge{
 			ID:      "usage",
 			Icon:    "gauge",
-			Label:   formatTokens(totalTokens),
+			Label:   tabplugin.FormatTokens(totalTokens),
 			Tone:    tabplugin.BadgeToneNeutral,
 			Tooltip: usageDetail,
 		})
@@ -1401,35 +1401,6 @@ func candidateDirectories(cwd string) []string {
 	return out
 }
 
-func formatCost(cost float64) string {
-	if cost <= 0 {
-		return "$0.00"
-	}
-	if cost < 0.01 {
-		return "<$0.01"
-	}
-	if cost < 10 {
-		return fmt.Sprintf("$%.2f", cost)
-	}
-	if cost < 100 {
-		return fmt.Sprintf("$%.1f", cost)
-	}
-	return fmt.Sprintf("$%.0f", cost)
-}
-
-func formatTokens(n int64) string {
-	if n < 1000 {
-		return strconv.FormatInt(n, 10)
-	}
-	if n < 10_000 {
-		return fmt.Sprintf("%.1fk", float64(n)/1000)
-	}
-	if n < 1_000_000 {
-		return fmt.Sprintf("%dk", n/1000)
-	}
-	return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
-}
-
 func formatUsageDetail(cost float64, inTok, outTok, reasonTok, cacheRead int64) string {
 	var parts []string
 	if cost > 0 {
@@ -1437,12 +1408,12 @@ func formatUsageDetail(cost float64, inTok, outTok, reasonTok, cacheRead int64) 
 	}
 	total := inTok + outTok + reasonTok
 	if total > 0 || cacheRead > 0 {
-		tokStr := fmt.Sprintf("Tokens: %s in / %s out", formatTokens(inTok), formatTokens(outTok))
+		tokStr := fmt.Sprintf("Tokens: %s in / %s out", tabplugin.FormatTokens(inTok), tabplugin.FormatTokens(outTok))
 		if reasonTok > 0 {
-			tokStr += fmt.Sprintf(" / %s reasoning", formatTokens(reasonTok))
+			tokStr += fmt.Sprintf(" / %s reasoning", tabplugin.FormatTokens(reasonTok))
 		}
 		if cacheRead > 0 {
-			tokStr += fmt.Sprintf(" (%s cached)", formatTokens(cacheRead))
+			tokStr += fmt.Sprintf(" (%s cached)", tabplugin.FormatTokens(cacheRead))
 		}
 		parts = append(parts, tokStr)
 	}

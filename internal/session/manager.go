@@ -19,6 +19,7 @@ import (
 	"kitsune.com.br/terminal/internal/pty"
 	"kitsune.com.br/terminal/internal/shell"
 	"kitsune.com.br/terminal/internal/tabplugin"
+	"kitsune.com.br/terminal/internal/tabplugin/claudecode"
 	"kitsune.com.br/terminal/internal/tabplugin/opencode"
 	"kitsune.com.br/terminal/internal/vt"
 )
@@ -125,7 +126,7 @@ func NewManager(store Store, emitter Emitter) (*Manager, error) {
 	}
 
 	m.plugins = tabplugin.NewCoordinator(
-		[]tabplugin.Plugin{opencode.New()},
+		[]tabplugin.Plugin{opencode.New(), claudecode.New()},
 		m.handlePluginIndicator,
 	)
 	if m.pluginsDir != "" {

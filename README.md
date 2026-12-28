@@ -11,7 +11,7 @@ A macOS-first, block-based terminal GUI built with **Go + Wails v3** and **React
   - Actions: **Copy Command**, **Copy Output** (plain text, ANSI-stripped), **Re-run**, **Delete**, and **Stop (`Ctrl+C`)** while running
 - **Persistent Shell Sessions + Interactive / Fullscreen TUI Support**: Each tab runs a persistent `zsh` or `bash` login shell inside a Unix PTY with OSC 133 / OSC 7 shell integration hooks. Interactive prompts (`sudo`, `read`, `git add -p`) stream live inside `@xterm/xterm`, and fullscreen apps (`vim`, `htop`, `less`, `ssh`) automatically expand into fullscreen alternate-screen mode.
 - **Session Persistence**: Open vertical tabs, working directories, command blocks, and collapse states are saved to SQLite (`~/Library/Application Support/KitsuneTerminal/state.db`) and restored across restarts.
-- **Tab Indicator Plugins**: Program-aware vertical tab indicators with built-in plugins (starting with **OpenCode** — live working/idle/needs-input state, active subagent count, and cost/token usage) plus user-extensible script plugins in `~/.config/kitsune-terminal/plugins/<name>/plugin.json`.
+- **Tab Indicator Plugins**: Program-aware vertical tab indicators with built-in plugins (**OpenCode** — live working/idle/needs-input state, active subagent count, and cost/token usage; **Claude Code** — working/thinking/running-tool/approval-needed state, plan-mode flag, and cost/token/lines-changed usage) plus user-extensible script plugins in `~/.config/kitsune-terminal/plugins/<name>/plugin.json`.
 
 ### Writing External Tab Plugins
 
@@ -80,6 +80,34 @@ supersedes it. Fallback titles are never surfaced as tab titles or in
 tooltips, and an empty suggestion reverts the tab title to the command's
 app name. See `resolveSession` in `internal/tabplugin/opencode/plugin.go`
 for the full ladder.
+
+### Claude Code tab correlation
+
+The built-in Claude Code plugin works from the session transcripts the CLI
+appends under `~/.claude/projects/<sanitized-cwd>/<session-id>.jsonl` (there
+is no local service API to query). The project directory name is the cwd with
+every non-alphanumeric character replaced by `-`; `$CLAUDE_CONFIG_DIR` is
+honored. Only the trailing window of a transcript is parsed, so even
+hundreds-of-megabytes sessions cost a couple of milliseconds per poll, and an
+mtime fingerprint watch refreshes indicators near-instantly between polls.
+
+Each tab maps to a session via (in order) an explicit `--resume`/`-r` flag, a
+`--continue`/`-c` flag (newest session), an OSC 0/2 terminal-title match, the
+tab's own previously claimed session, or the best unclaimed *live* session in
+the tab's working directory — live meaning the transcript was modified within
+the last 90 seconds. That liveness rule is what keeps a fresh `claude` tab
+(showing the prompt screen) from binding — and stickily keeping — yesterday's
+session: it reports a neutral "Ready" indicator until its own transcript
+appears.
+
+State comes from the tail of the transcript: a user entry with no response
+yet means "Thinking", a tool call whose `call-started` entry exists means
+"Running <tool>", a tool call with neither `call-started` nor `tool_result`
+means "Approval needed" (attention), and a terminal assistant entry means
+"Idle" (including Claude Code's synthetic `stop_sequence` entries for API or
+auth failures). Usage badges (cost, tokens, lines added/removed) come from the
+trailing `cost-state` entry. See `resolveSession` and `deriveState` in
+`internal/tabplugin/claudecode/plugin.go`.
 
 ## Development
 
