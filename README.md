@@ -45,18 +45,19 @@ Kitsune invokes `command` with the tab context JSON on `stdin` (and `KITSUNE_*` 
 }
 ```
 
-### Known limitation: OpenCode tab correlation
+### OpenCode tab correlation
 
 The built-in OpenCode plugin maps each tab to a session via (in order) an
-explicit `--session`/`-s` flag, the tab's working directory plus OSC 0/2
-terminal-title match, the currently active session, or the most recently
-updated session in that directory. When **two tabs run OpenCode in the same
-directory with no distinguishing terminal title**, both fall through to the
-last two heuristics and bind to the *same* session, showing duplicated
-indicators, subagent counts, and usage on both tabs. Launching with an
-explicit session id (`opencode --session <id>`) avoids this. See the
-`resolveSession` doc comment in `internal/tabplugin/opencode/plugin.go` for
-the full ladder and planned disambiguation strategies.
+explicit `--session`/`-s` flag, an OSC 0/2 terminal-title match, the tab's
+own previously claimed session, or the best unclaimed session in the tab's
+working directory (active first, otherwise newest). Sessions are *claimed*
+per tab, so two tabs running OpenCode in the same directory bind different
+sessions instead of mirroring the newest one, and a tab with no free session
+to claim (e.g. a fresh instance on the landing screen) shows a neutral
+"Ready" indicator rather than another tab's session. Two tabs can still
+legitimately share one session — when launched with the same `--session` id
+or when their terminal titles match the same session. See `resolveSession`
+in `internal/tabplugin/opencode/plugin.go` for the full ladder.
 
 ## Development
 

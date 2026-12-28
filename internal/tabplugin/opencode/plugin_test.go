@@ -368,3 +368,188 @@ func TestOpenCodePluginMissingServiceGraceful(t *testing.T) {
 		t.Fatalf("expected (nil, nil) when service.json missing, got (%+v, %v)", ind, err)
 	}
 }
+
+// Two tabs running OpenCode in the same directory with no distinguishing
+// terminal title must not mirror the same session: the first claims it and
+// the second (fresh instance, no free session) reports "Ready" instead of
+// displaying the first tab's session.
+func TestOpenCodePluginClaimExclusionTwoTabsSameDir(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{"ses_a": "running"},
+		sessions: []map[string]any{
+			{
+				"id":       "ses_a",
+				"title":    "Only session",
+				"location": map[string]any{"directory": "/work/x"},
+			},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/x",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-a: %v", err)
+	}
+	if indA.State != tabplugin.IndicatorStateWorking {
+		t.Fatalf("expected tab-a to bind the session (working), got %+v", indA)
+	}
+
+	indB, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/x",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-b: %v", err)
+	}
+	if indB.State != tabplugin.IndicatorStateIdle || indB.Summary != "Ready" {
+		t.Fatalf("expected tab-b to show Ready (session claimed by tab-a), got %+v", indB)
+	}
+}
+
+// Claims partition a directory's sessions across its tabs and stay sticky:
+// when a newer session appears, an already-bound tab keeps its own session
+// instead of flipping to the newest one, and a fresh tab claims the leftover.
+func TestOpenCodePluginStickyClaimAndPartitioning(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{ // mock returns list order = API's newest-first order
+			{"id": "ses_new", "title": "Second", "location": map[string]any{"directory": "/work/y"}},
+			{"id": "ses_old", "title": "First", "location": map[string]any{"directory": "/work/y"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	poll := func(tabID string) *tabplugin.TabIndicator {
+		t.Helper()
+		ind, err := plug.Poll(context.Background(), tabplugin.TabContext{
+			TabID: tabID, Program: "opencode", Command: "opencode", CWD: "/work/y",
+		})
+		if err != nil {
+			t.Fatalf("Poll %s: %v", tabID, err)
+		}
+		if ind == nil {
+			t.Fatalf("Poll %s: expected non-nil indicator", tabID)
+		}
+		return ind
+	}
+
+	if indA := poll("tab-a"); !strings.Contains(indA.Tooltip, "Second") {
+		t.Fatalf("expected tab-a to bind ses_new, got %+v", indA.Tooltip)
+	}
+	if indB := poll("tab-b"); !strings.Contains(indB.Tooltip, "First") {
+		t.Fatalf("expected tab-b to bind ses_old (partitioned), got %+v", indB.Tooltip)
+	}
+
+	// A newer session appears in the directory; tab-a must stay on ses_new.
+	st.mu.Lock()
+	st.sessions = append([]map[string]any{
+		{"id": "ses_newer", "title": "Third", "location": map[string]any{"directory": "/work/y"}},
+	}, st.sessions...)
+	st.mu.Unlock()
+
+	if indA := poll("tab-a"); !strings.Contains(indA.Tooltip, "Second") {
+		t.Fatalf("expected tab-a to keep ses_new (sticky claim), got %+v", indA.Tooltip)
+	}
+	if indC := poll("tab-c"); !strings.Contains(indC.Tooltip, "Third") {
+		t.Fatalf("expected tab-c to bind the new ses_newer, got %+v", indC.Tooltip)
+	}
+}
+
+// An OSC-title match may legitimately bind a session already claimed by
+// another tab (two tabs running the same session, e.g. via `opencode
+// continue`): both display it, and the title matcher must not steal the
+// owner's claim (which would ping-pong the binding between polls).
+func TestOpenCodePluginTitleMatchSharesClaimedSession(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{"ses_shared": "running"},
+		sessions: []map[string]any{
+			{"id": "ses_shared", "title": "Shared build", "location": map[string]any{"directory": "/work/z"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	// tab-a claims ses_shared (no title yet).
+	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/z",
+	})
+	if err != nil || indA.State != tabplugin.IndicatorStateWorking {
+		t.Fatalf("expected tab-a to claim and bind ses_shared, got (%+v, %v)", indA, err)
+	}
+
+	// tab-b's terminal title matches ses_shared: shared display, no steal.
+	indB, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/z",
+		TerminalTitle: "OC | Shared build",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-b: %v", err)
+	}
+	if indB.State != tabplugin.IndicatorStateWorking || !strings.Contains(indB.Tooltip, "Shared build") {
+		t.Fatalf("expected tab-b to display the shared session, got %+v", indB)
+	}
+
+	// tab-a keeps its claim and stays bound afterwards.
+	indA2, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/z",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-a again: %v", err)
+	}
+	if !strings.Contains(indA2.Tooltip, "Shared build") {
+		t.Fatalf("expected tab-a to stay bound after tab-b's title match, got %+v", indA2)
+	}
+}
+
+// Claims are released when a tab unbinds (OnTabUnbind) and when its session
+// disappears from the directory listing, so abandoned sessions do not stay
+// reserved forever.
+func TestOpenCodePluginClaimReleaseOnUnbindAndVanish(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{
+			{"id": "ses_solo", "title": "Solo", "location": map[string]any{"directory": "/work/w"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/w",
+	})
+	if err != nil || !strings.Contains(indA.Tooltip, "Solo") {
+		t.Fatalf("expected tab-a to bind ses_solo, got (%+v, %v)", indA, err)
+	}
+
+	// Tab A stops matching the plugin: its claim is released, so tab B can
+	// bind the session.
+	plug.OnTabUnbind("tab-a")
+	indB, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/w",
+	})
+	if err != nil || !strings.Contains(indB.Tooltip, "Solo") {
+		t.Fatalf("expected tab-b to bind ses_solo after unbind release, got (%+v, %v)", indB, err)
+	}
+
+	// The session vanishes from the directory: tab B's claim is released and
+	// it reports Ready instead of a stale binding.
+	st.mu.Lock()
+	st.sessions = nil
+	st.mu.Unlock()
+	indB2, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/w",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-b after vanish: %v", err)
+	}
+	if indB2.Summary != "Ready" {
+		t.Fatalf("expected tab-b to show Ready after its session vanished, got %+v", indB2)
+	}
+}

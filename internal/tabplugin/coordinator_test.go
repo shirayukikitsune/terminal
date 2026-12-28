@@ -302,6 +302,73 @@ func TestCoordinatorPluginSwitchClearsBeforeNewIndicator(t *testing.T) {
 	}
 }
 
+type unbindStubPlugin struct {
+	stubPlugin
+	mu      sync.Mutex
+	unbound []string
+}
+
+func (u *unbindStubPlugin) OnTabUnbind(tabID string) {
+	u.mu.Lock()
+	u.unbound = append(u.unbound, tabID)
+	u.mu.Unlock()
+}
+
+func (u *unbindStubPlugin) unbinds() []string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]string(nil), u.unbound...)
+}
+
+// TestCoordinatorNotifiesUnbindPlugin guards the dispatch contract: every
+// binding stop path (ClearTab, plugin switch via UpdateTab, and Close) must
+// synchronously notify UnbindPlugin so stateful plugins can release per-tab
+// resources like OpenCode session claims.
+func TestCoordinatorNotifiesUnbindPlugin(t *testing.T) {
+	ub := &unbindStubPlugin{
+		stubPlugin: stubPlugin{
+			id:           "claimy",
+			program:      "claimy",
+			pollInterval: 10 * time.Second,
+			pollFn: func(_ context.Context, _ tabplugin.TabContext) (*tabplugin.TabIndicator, error) {
+				return &tabplugin.TabIndicator{Summary: "bound"}, nil
+			},
+		},
+	}
+	other := &stubPlugin{
+		id:           "other",
+		program:      "otherapp",
+		pollInterval: 10 * time.Second,
+		pollFn: func(_ context.Context, _ tabplugin.TabContext) (*tabplugin.TabIndicator, error) {
+			return &tabplugin.TabIndicator{Summary: "other"}, nil
+		},
+	}
+
+	coord := tabplugin.NewCoordinator([]tabplugin.Plugin{ub, other}, func(string, *tabplugin.TabIndicator) {})
+	defer coord.Close()
+
+	// Bind, then clear: unbind fires for the cleared tab.
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t1", Program: "claimy"})
+	coord.ClearTab("t1")
+	if got := ub.unbinds(); len(got) != 1 || got[0] != "t1" {
+		t.Fatalf("expected unbind(t1) after ClearTab, got %v", got)
+	}
+
+	// Rebind, then switch the tab to another plugin: unbind fires again.
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t1", Program: "claimy"})
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t1", Program: "otherapp"})
+	if got := ub.unbinds(); len(got) != 2 || got[1] != "t1" {
+		t.Fatalf("expected second unbind(t1) on plugin switch, got %v", got)
+	}
+
+	// Close with a live binding: unbind fires on shutdown too.
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t2", Program: "claimy"})
+	coord.Close()
+	if got := ub.unbinds(); len(got) != 3 || got[2] != "t2" {
+		t.Fatalf("expected unbind(t2) on Close, got %v", got)
+	}
+}
+
 func TestExternalScriptPluginLoadAndOverride(t *testing.T) {
 	dir := t.TempDir()
 

@@ -27,3 +27,14 @@ type WatchPlugin interface {
 	Plugin
 	StartWatch(ctx context.Context, triggerRefresh func()) error
 }
+
+// UnbindPlugin is an optional interface plugins can implement to be notified
+// when a tab stops matching them — the command finished, the tab was closed,
+// the tab rebound to a different plugin, or the coordinator shut down. It
+// lets stateful plugins release per-tab resources (e.g. OpenCode session
+// claims). OnTabUnbind is invoked synchronously while the Coordinator's
+// internal lock is held and must never call back into the Coordinator.
+type UnbindPlugin interface {
+	Plugin
+	OnTabUnbind(tabID string)
+}

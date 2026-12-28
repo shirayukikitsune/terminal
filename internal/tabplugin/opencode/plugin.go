@@ -105,6 +105,12 @@ type Plugin struct {
 	mu            sync.Mutex
 	cachedService *serviceConfig
 	retrySessions map[string]bool
+	// claims maps a root session ID to the tab that resolved it, so tabs
+	// running OpenCode in the same working directory bind different sessions
+	// instead of all mirroring the newest one. Guarded by mu. Each tab holds
+	// at most one claim; claims are released via OnTabUnbind and when the
+	// session disappears from its directory listing.
+	claims map[string]string
 }
 
 // New creates the built-in OpenCode tab plugin using the default service discovery path.
@@ -124,6 +130,7 @@ func NewWithServicePath(servicePath string) *Plugin {
 			Timeout: 0,
 		},
 		retrySessions: make(map[string]bool),
+		claims:        make(map[string]string),
 	}
 }
 
@@ -487,30 +494,32 @@ func (p *Plugin) fetchActiveSessions(ctx context.Context, cfg *serviceConfig) (m
 // resolveSession maps a tab to the OpenCode root session it is running.
 //
 // Resolution ladder (first hit wins):
-//  1. An explicit --session/-s flag on the tab's command line (authoritative).
+//  1. An explicit --session/-s flag on the tab's command line (authoritative;
+//     may deliberately share a session also running in another tab, so it
+//     bypasses claims entirely).
 //  2. Sessions located in the tab's working directory — raw path first, then
 //     the symlink-resolved path — filtered to root sessions (ParentID empty;
 //     subagents never match directly).
-//  3. Within those roots: an OSC 0/2 terminal-title match (exact, then
-//     prefix/contains, to survive truncated titles).
-//  4. Otherwise the currently active root session in that directory.
-//  5. Otherwise the most recently updated root session (API sorts newest
-//     first).
+//  3. An OSC 0/2 terminal-title match (exact, then prefix/contains) — the
+//     strongest evidence of which session this TUI currently displays. Binds
+//     even when another tab holds the claim (two tabs can genuinely run the
+//     same session, e.g. via `opencode continue`), but only takes over the
+//     claim when it is free, so identical titles never ping-pong a claim
+//     between tabs.
+//  4. This tab's own surviving claim (sticky): keeps a tab bound to its
+//     session even when newer sessions later appear in the directory.
+//  5. The best unclaimed candidate — active first, otherwise the newest —
+//     claimed for this tab. Claims partition a directory's sessions across
+//     the tabs running there, so two tabs never mirror the same session by
+//     accident.
+//  6. Every candidate is claimed by another tab and nothing matches: the tab
+//     has no session of its own (fresh instance on the landing screen, or
+//     its session was deleted) — resolve to nil so the tab shows "Ready"
+//     instead of another tab's session.
 //
-// KNOWN LIMITATION (tracked for future work): when two tabs run OpenCode in
-// the SAME directory and neither has a distinguishing terminal title (e.g.
-// two fresh instances on the landing screen, or sessions with identical
-// titles), both fall through to steps 4/5 and bind to the SAME root session,
-// so both tabs display duplicated indicators, subagent counts, and usage
-// until their titles diverge. Step 1 avoids this whenever the user launches
-// with an explicit session id.
-//
-// Future disambiguation strategies (not implemented):
-//   - correlate a session's creation time with the tab's command StartedAt;
-//   - use the tab's foreground PGID (TabContext.ForegroundPGID) to identify
-//     which opencode process each tab actually hosts;
-//   - remember which session.created SSE events arrive while a specific tab's
-//     command is starting, and prefer those candidates for that tab.
+// Claims are released when the tab unbinds (OnTabUnbind) or when its session
+// disappears from the directory listing, so abandoned sessions do not stay
+// reserved forever.
 func (p *Plugin) resolveSession(
 	ctx context.Context,
 	cfg *serviceConfig,
@@ -549,6 +558,9 @@ func (p *Plugin) resolveSession(
 		}
 	}
 	if len(sessions) == 0 {
+		// No sessions in this directory at all — release this tab's claims,
+		// which can only point at sessions that no longer exist here.
+		p.reconcileClaims(tab.TabID, nil)
 		return nil, tab.CWD, nil
 	}
 
@@ -563,11 +575,16 @@ func (p *Plugin) resolveSession(
 		roots = sessions
 	}
 
-	// 2a. Match OSC 0/2 terminal title against session titles (handles multiple tabs in the same dir).
+	// Release this tab's claims whose sessions vanished from the directory
+	// (deleted or moved) and find its surviving claim for sticky binding.
+	sticky := p.reconcileClaims(tab.TabID, roots)
+
+	// 3. Match OSC 0/2 terminal title against session titles.
 	if cleanTitle := normalizeOpenCodeTitle(tab.TerminalTitle); cleanTitle != "" {
 		// Prefer exact case-insensitive title match first.
 		for i := range roots {
 			if strings.EqualFold(strings.TrimSpace(roots[i].Title), cleanTitle) {
+				p.switchClaim(roots[i].ID, tab.TabID)
 				return &roots[i], matchedDir, nil
 			}
 		}
@@ -576,20 +593,122 @@ func (p *Plugin) resolveSession(
 		for i := range roots {
 			rt := strings.ToLower(strings.TrimSpace(roots[i].Title))
 			if rt != "" && (strings.HasPrefix(rt, lowerTitle) || strings.HasPrefix(lowerTitle, rt)) {
+				p.switchClaim(roots[i].ID, tab.TabID)
 				return &roots[i], matchedDir, nil
 			}
 		}
 	}
 
-	// 2b. Prefer a currently active root session in this directory.
-	for i := range roots {
-		if activeMap[roots[i].ID] {
-			return &roots[i], matchedDir, nil
-		}
+	// 4. Sticky claim: stay bound to the session this tab already owns.
+	if sticky != nil {
+		return sticky, matchedDir, nil
 	}
 
-	// 2c. Fallback to the most recently updated root session (API returns newest first).
-	return &roots[0], matchedDir, nil
+	// 5. Claim the best unclaimed session in this directory (active first,
+	// otherwise the newest; the API returns newest first).
+	if s := p.claimBestUnclaimed(roots, activeMap, tab.TabID); s != nil {
+		return s, matchedDir, nil
+	}
+
+	// 6. Every candidate is claimed by another tab and no title match: this
+	// tab has no session of its own.
+	return nil, tab.CWD, nil
+}
+
+// switchClaim atomically releases every claim held by tabID and claims
+// sessionID in its place, unless another tab holds it. Returns false when the
+// session is claimed elsewhere; the caller may still display it (an OSC-title
+// match is genuine evidence the tab is running it) — it just may not own the
+// fallback slot.
+func (p *Plugin) switchClaim(sessionID, tabID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for sid, owner := range p.claims {
+		if owner == tabID {
+			delete(p.claims, sid)
+		}
+	}
+	if owner, ok := p.claims[sessionID]; ok && owner != tabID {
+		return false
+	}
+	p.claims[sessionID] = tabID
+	return true
+}
+
+// releaseTabClaims drops every claim held by tabID.
+func (p *Plugin) releaseTabClaims(tabID string) {
+	p.mu.Lock()
+	for sid, owner := range p.claims {
+		if owner == tabID {
+			delete(p.claims, sid)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// reconcileClaims releases this tab's claims whose sessions no longer appear
+// among the directory candidates (deleted or moved) and returns the tab's
+// surviving claimed session for sticky binding, if any.
+func (p *Plugin) reconcileClaims(tabID string, candidates []sessionInfo) *sessionInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	present := make(map[string]bool, len(candidates))
+	for i := range candidates {
+		present[candidates[i].ID] = true
+	}
+
+	var sticky *sessionInfo
+	for sid, owner := range p.claims {
+		if owner != tabID {
+			continue
+		}
+		if !present[sid] {
+			delete(p.claims, sid)
+			continue
+		}
+		for i := range candidates {
+			if candidates[i].ID == sid {
+				sticky = &candidates[i]
+			}
+		}
+	}
+	return sticky
+}
+
+// claimBestUnclaimed claims the best unclaimed candidate for tabID — an
+// active one first, otherwise the newest (the API returns newest first) —
+// and returns it, or nil when every candidate is claimed by another tab.
+func (p *Plugin) claimBestUnclaimed(candidates []sessionInfo, activeMap map[string]bool, tabID string) *sessionInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	unclaimed := func(s *sessionInfo) bool {
+		owner, ok := p.claims[s.ID]
+		return !ok || owner == tabID
+	}
+	for i := range candidates {
+		if activeMap[candidates[i].ID] && unclaimed(&candidates[i]) {
+			s := candidates[i]
+			p.claims[s.ID] = tabID
+			return &s
+		}
+	}
+	for i := range candidates {
+		if unclaimed(&candidates[i]) {
+			s := candidates[i]
+			p.claims[s.ID] = tabID
+			return &s
+		}
+	}
+	return nil
+}
+
+// OnTabUnbind releases the tab's session claims when it stops matching this
+// plugin (command finished, tab closed, or rebound to another plugin), so its
+// sessions become claimable by other tabs in the same directory.
+func (p *Plugin) OnTabUnbind(tabID string) {
+	p.releaseTabClaims(tabID)
 }
 
 func (p *Plugin) fetchChildSessions(ctx context.Context, cfg *serviceConfig, parentID string) ([]sessionInfo, error) {

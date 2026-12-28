@@ -263,9 +263,14 @@ func (c *Coordinator) Close() {
 
 	for _, b := range tabs {
 		b.mu.Lock()
+		plugin := b.plugin
+		tabID := b.ctx.TabID
 		cancel := b.cancel
 		b.cancel = nil
 		b.mu.Unlock()
+		if unbindable, ok := plugin.(UnbindPlugin); ok {
+			unbindable.OnTabUnbind(tabID)
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -343,14 +348,22 @@ func (c *Coordinator) startBindingLocked(tabCtx TabContext, p Plugin) *tabBindin
 }
 
 func (c *Coordinator) stopBindingLocked(b *tabBinding, emitClear bool) {
+	plugin := b.plugin
+	tabID := b.ctx.TabID
 	b.mu.Lock()
 	cancel := b.cancel
 	b.cancel = nil
 	hadIndicator := b.hasEmitted && b.lastEmitted != nil
-	tabID := b.ctx.TabID
 	b.lastEmitted = nil
 	b.hasEmitted = true
 	b.mu.Unlock()
+
+	// Notify stateful plugins (e.g. OpenCode session claims) that the tab no
+	// longer matches them. Synchronous under c.mu: OnTabUnbind must not call
+	// back into the Coordinator (same contract as onUpdate).
+	if unbindable, ok := plugin.(UnbindPlugin); ok {
+		unbindable.OnTabUnbind(tabID)
+	}
 
 	if cancel != nil {
 		cancel()
