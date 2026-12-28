@@ -85,3 +85,9 @@ Run backend tests:
 ```bash
 go test -race ./...
 ```
+
+## License
+
+Released under the [MIT Non-Commercial License](LICENSE). Free for personal,
+educational, and other non-commercial use; commercial use requires prior
+written permission from the author.
