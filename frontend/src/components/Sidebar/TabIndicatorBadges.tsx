@@ -17,6 +17,7 @@ import {
   BadgeTone,
   type IndicatorBadge,
 } from "../../../bindings/kitsune.com.br/terminal/internal/tabplugin/models";
+import { Tooltip } from "../common/Tooltip";
 
 const ICON_MAP: Record<string, LucideIcon> = {
   activity: Activity,
@@ -65,23 +66,24 @@ export function TabIndicatorBadges({
   }
 
   return (
-    <div
-      className="flex flex-wrap items-center gap-1 mt-1.5"
-      title={fallbackTooltip || undefined}
-    >
+    <div className="flex flex-wrap items-center gap-1 mt-1.5">
       {badges.map((badge, idx) => {
         const Icon = badge.icon ? ICON_MAP[badge.icon] : undefined;
         return (
-          <span
+          <Tooltip
             key={badge.id || `${badge.label}-${idx}`}
-            title={badge.tooltip || fallbackTooltip || undefined}
-            className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[10px] font-medium leading-[14px] border max-w-full truncate ${toneClasses(
-              badge.tone
-            )}`}
+            content={badge.tooltip || fallbackTooltip || undefined}
+            placement="right"
           >
-            {Icon && <Icon className="w-2.5 h-2.5 shrink-0" />}
-            <span className="truncate">{badge.label}</span>
-          </span>
+            <span
+              className={`inline-flex items-center gap-1 px-1.5 py-[1px] rounded text-[10px] font-medium leading-[14px] border max-w-full truncate ${toneClasses(
+                badge.tone
+              )}`}
+            >
+              {Icon && <Icon className="w-2.5 h-2.5 shrink-0" />}
+              <span className="truncate">{badge.label}</span>
+            </span>
+          </Tooltip>
         );
       })}
     </div>

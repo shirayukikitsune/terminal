@@ -15,6 +15,7 @@ import {
 } from "../../../bindings/kitsune.com.br/terminal/internal/session/models";
 import { useTerminalStore } from "../../store/terminalStore";
 import { shellDisplayName, shortenPath } from "../../utils/format";
+import { Tooltip } from "../common/Tooltip";
 
 interface CommandInputBarProps {
   tab: Tab;
@@ -263,13 +264,15 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
       {/* Context Row: CWD + Shell badge */}
       <div className="flex items-center justify-between gap-2 mb-1.5 px-1 text-[11px]">
         <div className="flex items-center gap-2 min-w-0">
-          <span
-            title={tab.cwd}
-            className="inline-flex items-center gap-1.5 font-mono text-slate-300 truncate"
+          <Tooltip
+            content={<span className="font-mono">{tab.cwd}</span>}
+            placement="top"
           >
-            <Folder className="w-3 h-3 text-orange-400/90 shrink-0" />
-            <span className="truncate">{shortenPath(tab.cwd)}</span>
-          </span>
+            <span className="inline-flex items-center gap-1.5 font-mono text-slate-300 truncate">
+              <Folder className="w-3 h-3 text-orange-400/90 shrink-0" />
+              <span className="truncate">{shortenPath(tab.cwd)}</span>
+            </span>
+          </Tooltip>
           <span className="px-1.5 py-0.5 rounded bg-white/[0.05] text-slate-400 font-mono text-[10px]">
             {shellDisplayName(tab.shell)}
           </span>
@@ -325,15 +328,16 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
             autoCapitalize="off"
             className="flex-1 bg-transparent text-[13.5px] font-mono text-slate-100 placeholder:text-slate-500 outline-none resize-none leading-relaxed max-h-40"
           />
-          <button
-            type="button"
-            disabled={!draft.trim() || isStarting}
-            onClick={submit}
-            title="Run command (Enter)"
-            className="p-1.5 rounded-lg bg-orange-500/90 hover:bg-orange-400 disabled:bg-white/[0.06] disabled:text-slate-600 text-slate-950 transition-colors shrink-0"
-          >
-            <CornerDownLeft className="w-3.5 h-3.5" />
-          </button>
+          <Tooltip content="Run command (Enter)" placement="top">
+            <button
+              type="button"
+              disabled={!draft.trim() || isStarting}
+              onClick={submit}
+              className="p-1.5 rounded-lg bg-orange-500/90 hover:bg-orange-400 disabled:bg-white/[0.06] disabled:text-slate-600 text-slate-950 transition-colors shrink-0"
+            >
+              <CornerDownLeft className="w-3.5 h-3.5" />
+            </button>
+          </Tooltip>
         </div>
       )}
     </div>

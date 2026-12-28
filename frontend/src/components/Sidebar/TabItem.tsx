@@ -6,6 +6,7 @@ import {
 } from "../../../bindings/kitsune.com.br/terminal/internal/session/models";
 import { IndicatorState } from "../../../bindings/kitsune.com.br/terminal/internal/tabplugin/models";
 import { shortenPath } from "../../utils/format";
+import { Tooltip } from "../common/Tooltip";
 import { TabIndicatorBadges } from "./TabIndicatorBadges";
 
 interface TabItemProps {
@@ -60,6 +61,24 @@ export const TabItem = memo(function TabItem({
 
   const indicator = tab.indicator ?? null;
   const badges = indicator?.badges ?? [];
+
+  const indicatorDetail = indicator?.tooltip || indicator?.summary || null;
+
+  // Rich tooltip shown when hovering the tab title (expanded or collapsed):
+  // full title, full working directory and any plugin indicator detail.
+  const titleTooltip = (
+    <div className="min-w-0">
+      <div className="text-[12px] font-medium leading-snug text-slate-100">
+        {tab.title}
+      </div>
+      <div className="mt-1 break-all font-mono text-slate-400">{tab.cwd}</div>
+      {indicatorDetail && (
+        <div className="mt-2 whitespace-pre-line border-t border-white/[0.08] pt-2">
+          {indicatorDetail}
+        </div>
+      )}
+    </div>
+  );
 
   const renderStatusDot = () => {
     if (indicator?.state) {
@@ -116,44 +135,39 @@ export const TabItem = memo(function TabItem({
   };
 
   if (collapsed) {
-    const collapsedTitle = [
-      `${tab.title} — ${tab.cwd}`,
-      indicator?.tooltip || indicator?.summary,
-    ]
-      .filter(Boolean)
-      .join("\n\n");
     const isAttention =
       indicator?.state === IndicatorState.IndicatorStateAttention;
 
     return (
-      <button
-        type="button"
-        onClick={() => onSelect(tab.id)}
-        title={collapsedTitle}
-        className={`relative group w-9 h-9 mx-auto flex items-center justify-center rounded-lg border transition-colors ${
-          isActive
-            ? "bg-orange-500/15 text-orange-300 border-orange-500/40"
-            : isAttention
-            ? "bg-amber-500/10 text-amber-200 border-amber-400/35 hover:bg-amber-500/15"
-            : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200"
-        }`}
-      >
-        <Terminal className="w-4 h-4" />
-        {indicator?.collapsedBadge && (
-          <span
-            className={`absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-bold leading-none flex items-center justify-center border border-[#090d12] ${
-              isAttention
-                ? "bg-amber-400 text-[#090d12]"
-                : "bg-sky-500 text-white"
-            }`}
-          >
-            {indicator.collapsedBadge}
+      <Tooltip content={titleTooltip} placement="right">
+        <button
+          type="button"
+          onClick={() => onSelect(tab.id)}
+          className={`relative group w-9 h-9 mx-auto flex items-center justify-center rounded-lg border transition-colors ${
+            isActive
+              ? "bg-orange-500/15 text-orange-300 border-orange-500/40"
+              : isAttention
+              ? "bg-amber-500/10 text-amber-200 border-amber-400/35 hover:bg-amber-500/15"
+              : "border-transparent text-slate-400 hover:bg-white/5 hover:text-slate-200"
+          }`}
+        >
+          <Terminal className="w-4 h-4" />
+          {indicator?.collapsedBadge && (
+            <span
+              className={`absolute -top-1 -right-1 min-w-[15px] h-[15px] px-1 rounded-full text-[9px] font-bold leading-none flex items-center justify-center border border-[#090d12] ${
+                isAttention
+                  ? "bg-amber-400 text-[#090d12]"
+                  : "bg-sky-500 text-white"
+              }`}
+            >
+              {indicator.collapsedBadge}
+            </span>
+          )}
+          <span className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center">
+            {renderStatusDot()}
           </span>
-        )}
-        <span className="absolute -bottom-0.5 -right-0.5 flex items-center justify-center">
-          {renderStatusDot()}
-        </span>
-      </button>
+        </button>
+      </Tooltip>
     );
   }
 
@@ -161,7 +175,6 @@ export const TabItem = memo(function TabItem({
     <div
       onClick={() => onSelect(tab.id)}
       onDoubleClick={() => setEditing(true)}
-      title={indicator?.tooltip || undefined}
       className={`group relative flex items-start gap-2.5 px-2.5 py-2 rounded-lg border cursor-pointer transition-colors select-none ${
         isActive
           ? "bg-[#161d27] text-slate-100 border-orange-500/35 shadow-sm"
@@ -200,16 +213,17 @@ export const TabItem = memo(function TabItem({
             className="w-full bg-[#0d1117] text-slate-100 placeholder:text-slate-500 text-[13px] font-medium px-1.5 py-0.5 rounded border border-orange-500/50 outline-none"
           />
         ) : (
-          <div className="text-[13px] font-medium leading-tight truncate">
-            {tab.title}
-          </div>
+          <Tooltip content={titleTooltip} placement="right">
+            <div>
+              <div className="text-[13px] font-medium leading-tight truncate">
+                {tab.title}
+              </div>
+              <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                {shortenPath(tab.cwd)}
+              </div>
+            </div>
+          </Tooltip>
         )}
-        <div
-          className="text-[11px] font-mono text-slate-500 truncate mt-0.5"
-          title={tab.cwd}
-        >
-          {shortenPath(tab.cwd)}
-        </div>
         {badges.length > 0 && (
           <TabIndicatorBadges
             badges={badges}
@@ -226,29 +240,31 @@ export const TabItem = memo(function TabItem({
           </span>
         )}
         {!editing && (
+          <Tooltip content="Rename tab" placement="right">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditing(true);
+              }}
+              className="hidden group-hover:flex p-1 rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors"
+            >
+              <Pencil className="w-3 h-3" />
+            </button>
+          </Tooltip>
+        )}
+        <Tooltip content="Close tab (⌘W)" placement="right">
           <button
             type="button"
-            title="Rename tab"
             onClick={(e) => {
               e.stopPropagation();
-              setEditing(true);
+              onClose(tab.id);
             }}
-            className="hidden group-hover:flex p-1 rounded hover:bg-white/10 text-slate-400 hover:text-slate-200 transition-colors"
+            className="hidden group-hover:flex p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition-colors"
           >
-            <Pencil className="w-3 h-3" />
+            <X className="w-3 h-3" />
           </button>
-        )}
-        <button
-          type="button"
-          title="Close tab (⌘W)"
-          onClick={(e) => {
-            e.stopPropagation();
-            onClose(tab.id);
-          }}
-          className="hidden group-hover:flex p-1 rounded hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 transition-colors"
-        >
-          <X className="w-3 h-3" />
-        </button>
+        </Tooltip>
       </div>
     </div>
   );

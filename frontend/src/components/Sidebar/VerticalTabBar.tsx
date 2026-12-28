@@ -1,6 +1,7 @@
 import { PanelLeftClose, PanelLeftOpen, Plus } from "lucide-react";
 import { useTerminalStore } from "../../store/terminalStore";
 import { KitsuneLogo } from "../common/KitsuneLogo";
+import { Tooltip } from "../common/Tooltip";
 import { TabItem } from "./TabItem";
 
 export function VerticalTabBar() {
@@ -30,40 +31,49 @@ export function VerticalTabBar() {
             Sessions ({tabs.length})
           </div>
         )}
-        <button
-          type="button"
-          onClick={toggleSidebar}
-          title={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
-          className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors shrink-0"
+        <Tooltip
+          content={collapsed ? "Expand sidebar (⌘B)" : "Collapse sidebar (⌘B)"}
+          placement="right"
         >
-          {collapsed ? (
-            <PanelLeftOpen className="w-4 h-4" />
-          ) : (
-            <PanelLeftClose className="w-4 h-4" />
-          )}
-        </button>
+          <button
+            type="button"
+            onClick={toggleSidebar}
+            className="p-1.5 rounded-md text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors shrink-0"
+          >
+            {collapsed ? (
+              <PanelLeftOpen className="w-4 h-4" />
+            ) : (
+              <PanelLeftClose className="w-4 h-4" />
+            )}
+          </button>
+        </Tooltip>
       </div>
 
       {/* New Tab Button */}
       <div className="px-2.5 py-2.5 flex items-center justify-center shrink-0">
-        <button
-          type="button"
-          onClick={() => void createTab()}
-          title="New vertical tab (⌘T)"
-          className={`flex items-center rounded-md text-xs font-medium transition-colors ${
-            collapsed
-              ? "w-9 h-9 justify-center bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200"
-              : "w-full h-9 px-2.5 justify-between bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200 border border-white/[0.06]"
-          }`}
+        <Tooltip
+          content="New vertical tab (⌘T)"
+          placement="right"
+          disabled={!collapsed}
         >
-          <span className="flex items-center gap-1.5">
-            <Plus className="w-3.5 h-3.5" />
-            {!collapsed && <span>New Tab</span>}
-          </span>
-          {!collapsed && (
-            <span className="text-[10px] font-mono text-slate-500">⌘T</span>
-          )}
-        </button>
+          <button
+            type="button"
+            onClick={() => void createTab()}
+            className={`flex items-center rounded-md text-xs font-medium transition-colors ${
+              collapsed
+                ? "w-9 h-9 justify-center bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200"
+                : "w-full h-9 px-2.5 justify-between bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200 border border-white/[0.06]"
+            }`}
+          >
+            <span className="flex items-center gap-1.5">
+              <Plus className="w-3.5 h-3.5" />
+              {!collapsed && <span>New Tab</span>}
+            </span>
+            {!collapsed && (
+              <span className="text-[10px] font-mono text-slate-500">⌘T</span>
+            )}
+          </button>
+        </Tooltip>
       </div>
 
       {/* Vertical Tab List */}
@@ -91,21 +101,26 @@ export function VerticalTabBar() {
       )}
 
       {/* Footer: Brand logo */}
-      <div
-        title="Kitsune Terminal"
-        className={`h-10 shrink-0 border-t border-white/[0.06] flex items-center select-none ${
-          collapsed ? "justify-center" : "px-3.5 gap-2"
-        }`}
+      <Tooltip
+        content="Kitsune Terminal"
+        placement="right"
+        disabled={!collapsed}
       >
-        <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#ff7847] via-[#ff5722] to-[#d84315] flex items-center justify-center shadow-sm shadow-orange-500/25 shrink-0">
-          <KitsuneLogo className="w-3.5 h-4 text-white" />
+        <div
+          className={`h-10 shrink-0 border-t border-white/[0.06] flex items-center select-none ${
+            collapsed ? "justify-center" : "px-3.5 gap-2"
+          }`}
+        >
+          <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#ff7847] via-[#ff5722] to-[#d84315] flex items-center justify-center shadow-sm shadow-orange-500/25 shrink-0">
+            <KitsuneLogo className="w-3.5 h-4 text-white" />
+          </div>
+          {!collapsed && (
+            <span className="text-[13px] font-semibold tracking-tight text-slate-100 truncate">
+              Kitsune Terminal
+            </span>
+          )}
         </div>
-        {!collapsed && (
-          <span className="text-[13px] font-semibold tracking-tight text-slate-100 truncate">
-            Kitsune Terminal
-          </span>
-        )}
-      </div>
+      </Tooltip>
     </aside>
   );
 }

@@ -59,3 +59,19 @@
 .xterm-viewport {
   background-color: transparent !important;
 }
+
+/* Custom tooltip pop-in (components/common/Tooltip.tsx) */
+@keyframes tooltip-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.tooltip-fade {
+  animation: tooltip-fade-in 120ms ease-out;
+}

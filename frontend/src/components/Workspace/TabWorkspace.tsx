@@ -11,6 +11,7 @@ import {
 import { useTerminalStore } from "../../store/terminalStore";
 import { shortenPath } from "../../utils/format";
 import { KitsuneLogo } from "../common/KitsuneLogo";
+import { Tooltip } from "../common/Tooltip";
 import { CommandBlock } from "./CommandBlock";
 import { CommandInputBar } from "./CommandInputBar";
 
@@ -76,53 +77,65 @@ export const TabWorkspace = memo(function TabWorkspace({
       {!tab.altScreen && (
         <header className="h-10 shrink-0 px-4 flex items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0d1117]/95">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="text-[13px] font-semibold text-slate-200 truncate">
-              {tab.title}
-            </span>
+            <Tooltip content={tab.title} placement="bottom">
+              <span className="text-[13px] font-semibold text-slate-200 truncate">
+                {tab.title}
+              </span>
+            </Tooltip>
             <span className="text-slate-600">/</span>
-            <span
-              title={tab.cwd}
-              className="text-xs font-mono text-slate-400 truncate"
+            <Tooltip
+              content={<span className="font-mono">{tab.cwd}</span>}
+              placement="bottom"
             >
-              {shortenPath(tab.cwd)}
-            </span>
+              <span className="text-xs font-mono text-slate-400 truncate">
+                {shortenPath(tab.cwd)}
+              </span>
+            </Tooltip>
           </div>
 
           {/* Workspace Block Controls */}
           <div className="flex items-center gap-1 shrink-0">
             {finishedBlocks.length > 0 && (
               <>
-                <button
-                  type="button"
-                  onClick={() =>
-                    void setAllBlocksCollapsed(tab.id, !allCollapsed)
-                  }
-                  title={
+                <Tooltip
+                  content={
                     allCollapsed ? "Expand all blocks" : "Collapse all blocks"
                   }
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors"
+                  placement="bottom"
                 >
-                  {allCollapsed ? (
-                    <>
-                      <ChevronsUpDown className="w-3.5 h-3.5" />
-                      <span>Expand All</span>
-                    </>
-                  ) : (
-                    <>
-                      <ChevronsDownUp className="w-3.5 h-3.5" />
-                      <span>Collapse All</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void clearTabBlocks(tab.id)}
-                  title="Clear finished blocks (⌘K)"
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void setAllBlocksCollapsed(tab.id, !allCollapsed)
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-400 hover:text-slate-100 hover:bg-white/[0.06] transition-colors"
+                  >
+                    {allCollapsed ? (
+                      <>
+                        <ChevronsUpDown className="w-3.5 h-3.5" />
+                        <span>Expand All</span>
+                      </>
+                    ) : (
+                      <>
+                        <ChevronsDownUp className="w-3.5 h-3.5" />
+                        <span>Collapse All</span>
+                      </>
+                    )}
+                  </button>
+                </Tooltip>
+                <Tooltip
+                  content="Clear finished blocks (⌘K)"
+                  placement="bottom"
                 >
-                  <Eraser className="w-3.5 h-3.5" />
-                  <span>Clear</span>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void clearTabBlocks(tab.id)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium text-slate-400 hover:text-rose-300 hover:bg-rose-500/10 transition-colors"
+                  >
+                    <Eraser className="w-3.5 h-3.5" />
+                    <span>Clear</span>
+                  </button>
+                </Tooltip>
               </>
             )}
           </div>
