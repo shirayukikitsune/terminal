@@ -675,3 +675,453 @@ func TestOpenCodePluginSuggestedTitle(t *testing.T) {
 		t.Fatalf("tooltip must include the session line for custom titles, got %q", ind2.Tooltip)
 	}
 }
+
+// A specific→generic terminal-title transition ("OC | <title>" → "OpenCode")
+// means the TUI navigated off its titled session — typically to a freshly
+// created one, whose fallback title keeps the terminal title generic. The
+// sticky claim must be released and the newest unclaimed session claimed
+// instead of showing a stale session.
+func TestOpenCodePluginTitleTransitionDropsStickyClaim(t *testing.T) {
+	st := &mockOpenCodeState{
+		sessions: []map[string]any{
+			{"id": "ses_b", "title": "Beta", "location": map[string]any{"directory": "/work/t"}},
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/t"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	poll := func(title string) *tabplugin.TabIndicator {
+		t.Helper()
+		ind, err := plug.Poll(context.Background(), tabplugin.TabContext{
+			TabID: "tab-t", Program: "opencode", Command: "opencode", CWD: "/work/t",
+			TerminalTitle: title,
+		})
+		if err != nil {
+			t.Fatalf("Poll: %v", err)
+		}
+		return ind
+	}
+
+	if ind := poll("OC | Alpha"); !boundSession(ind, "Alpha") {
+		t.Fatalf("expected title match to bind ses_a, got %+v", ind)
+	}
+	if ind := poll("OpenCode"); !boundSession(ind, "Beta") {
+		t.Fatalf("expected generic-title transition to rebind to the newest session, got %+v", ind)
+	}
+	// Staying generic is not another switch: the binding must hold steady.
+	if ind := poll("OpenCode"); !boundSession(ind, "Beta") {
+		t.Fatalf("expected binding to stay stable while the title stays generic, got %+v", ind)
+	}
+}
+
+// A session.created SSE event names the session the TUI just created; when a
+// single OpenCode tab runs in that directory it must rebind immediately —
+// the new session's fallback title leaves the terminal title generic, so the
+// sticky claim would otherwise keep the previous session until the first
+// prompt generates a real title.
+func TestOpenCodePluginSSESessionCreatedRebindsSoleTab(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/n"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	base := tabplugin.TabContext{
+		TabID: "tab-n", Program: "opencode", Command: "opencode", CWD: "/work/n",
+		TerminalTitle: "OpenCode",
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected initial bind to ses_a, got (%+v, %v)", ind, err)
+	}
+
+	// The TUI creates a new session and switches to it. The mock marks it
+	// active so the rebound indicator is distinguishable from ses_a's.
+	st.mu.Lock()
+	st.sessions = append([]map[string]any{
+		{"id": "ses_new", "title": "New session - 2026-12-28T10:00:00.000Z", "location": map[string]any{"directory": "/work/n"}},
+	}, st.sessions...)
+	st.active["ses_new"] = "running"
+	st.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 4)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	st.sseEvents <- `{"type":"session.created","properties":{"sessionID":"ses_new"}}`
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE watch trigger")
+	}
+
+	ind, err := plug.Poll(context.Background(), base)
+	if err != nil {
+		t.Fatalf("Poll after session.created: %v", err)
+	}
+	if ind.State != tabplugin.IndicatorStateWorking {
+		t.Fatalf("expected rebind to the active new session (working state), got %+v", ind)
+	}
+	if ind.SuggestedTitle != "" {
+		t.Fatalf("fallback session title must not be suggested, got %q", ind.SuggestedTitle)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}
+
+// With two OpenCode tabs in the same directory a switch hint cannot be
+// attributed to either of them — both must keep their sticky bindings.
+func TestOpenCodePluginSwitchHintRequiresSoleTab(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{
+			{"id": "ses_b", "title": "Beta", "location": map[string]any{"directory": "/work/s"}},
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/s"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	tabA := tabplugin.TabContext{TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/s", TerminalTitle: "OpenCode"}
+	tabB := tabplugin.TabContext{TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/s", TerminalTitle: "OpenCode"}
+
+	indA, err := plug.Poll(context.Background(), tabA)
+	if err != nil || !boundSession(indA, "Beta") {
+		t.Fatalf("expected tab-a to claim the newest session, got (%+v, %v)", indA, err)
+	}
+	indB, err := plug.Poll(context.Background(), tabB)
+	if err != nil || !boundSession(indB, "Alpha") {
+		t.Fatalf("expected tab-b to claim the remaining session, got (%+v, %v)", indB, err)
+	}
+
+	st.mu.Lock()
+	st.sessions = append([]map[string]any{
+		{"id": "ses_new", "title": "New session - 2026-12-28T10:00:00.000Z", "location": map[string]any{"directory": "/work/s"}},
+	}, st.sessions...)
+	st.active["ses_new"] = "running"
+	st.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 4)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	st.sseEvents <- `{"type":"tui.session.select","properties":{"sessionID":"ses_new"}}`
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE watch trigger")
+	}
+
+	if ind, err := plug.Poll(context.Background(), tabA); err != nil || !boundSession(ind, "Beta") {
+		t.Fatalf("tab-a must keep its binding when the hint is ambiguous, got (%+v, %v)", ind, err)
+	}
+	if ind, err := plug.Poll(context.Background(), tabB); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("tab-b must keep its binding when the hint is ambiguous, got (%+v, %v)", ind, err)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}
+
+// Fallback session titles ("New session - <stamp>") are placeholders until
+// the first prompt generates a real title: they must never surface as a
+// suggested tab title nor inside the tooltip, in either title mode.
+func TestOpenCodePluginFallbackTitleNeverSuggested(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{"ses_f": "running"},
+		sessions: []map[string]any{
+			{"id": "ses_f", "title": "New session - 2026-12-28T10:00:00.000Z", "location": map[string]any{"directory": "/work/f"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	base := tabplugin.TabContext{
+		TabID: "tab-f", Program: "opencode", Command: "opencode", CWD: "/work/f",
+		TerminalTitle: "OpenCode",
+	}
+	ind, err := plug.Poll(context.Background(), base)
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if ind.SuggestedTitle != "" {
+		t.Fatalf("fallback title must not be suggested as a tab title, got %q", ind.SuggestedTitle)
+	}
+	if strings.Contains(ind.Tooltip, "New session - ") {
+		t.Fatalf("fallback title must not appear in the tooltip, got %q", ind.Tooltip)
+	}
+	if ind.State != tabplugin.IndicatorStateWorking {
+		t.Fatalf("active fallback-titled session should still report working, got %+v", ind)
+	}
+
+	// With a custom tab title the session name would normally move into the
+	// tooltip's Session line — a fallback title stays hidden there too.
+	named := base
+	named.CustomTitle = true
+	ind2, err := plug.Poll(context.Background(), named)
+	if err != nil {
+		t.Fatalf("Poll named: %v", err)
+	}
+	if strings.Contains(ind2.Tooltip, "Session:") || strings.Contains(ind2.Tooltip, "New session - ") {
+		t.Fatalf("fallback title must stay hidden in the tooltip for custom tab titles, got %q", ind2.Tooltip)
+	}
+}
+
+// The TUIs do not retitle when switching internal session tabs, so after a
+// switch the terminal title still names the previous session. A prompt
+// starting in the switched-to session (session.execution.started /
+// session.status busy) is the user-typed evidence that must override the
+// stale title and rebind the tab; a mere creation or control event must not.
+func TestOpenCodePluginActivationHintOverridesStaleTitle(t *testing.T) {
+	st := &mockOpenCodeState{
+		sessions: []map[string]any{
+			{"id": "ses_b", "title": "Beta", "location": map[string]any{"directory": "/work/act"}},
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/act"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	// The tab binds Alpha through its (specific) terminal title.
+	base := tabplugin.TabContext{
+		TabID: "tab-act", Program: "opencode", Command: "opencode", CWD: "/work/act",
+		TerminalTitle: "OC | Alpha",
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected initial bind to ses_a via title match, got (%+v, %v)", ind, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 4)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	// A creation hint alone must yield to the specific terminal title.
+	st.sseEvents <- `{"type":"session.created","properties":{"sessionID":"ses_b"}}`
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE watch trigger")
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("creation hint must not override a specific terminal title, got (%+v, %v)", ind, err)
+	}
+
+	// The user types in ses_b — an execution starts there (payload in the
+	// current "data" wire shape) while the terminal title still names Alpha.
+	st.sseEvents <- `{"type":"session.execution.started","data":{"sessionID":"ses_b"}}`
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE watch trigger")
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Beta") {
+		t.Fatalf("activation hint must override the stale title and rebind, got (%+v, %v)", ind, err)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}
+
+// session.viewed and session.step.started are the activation events the
+// v2.5.x server reliably emits (payload under "data"); both must act as
+// switch hints that override a stale terminal title.
+func TestOpenCodePluginViewedAndStepHintsRebind(t *testing.T) {
+	st := &mockOpenCodeState{
+		sessions: []map[string]any{
+			{"id": "ses_b", "title": "Beta", "location": map[string]any{"directory": "/work/v"}},
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/v"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	base := tabplugin.TabContext{
+		TabID: "tab-v", Program: "opencode", Command: "opencode", CWD: "/work/v",
+		TerminalTitle: "OC | Alpha",
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected initial bind to ses_a via title match, got (%+v, %v)", ind, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 8)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	waitTrigger := func() {
+		t.Helper()
+		select {
+		case <-triggered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SSE watch trigger")
+		}
+	}
+
+	// The TUI switches to ses_b: the session gets marked viewed (observed
+	// live as {"sessionID":...,"idle":...} under "data").
+	st.sseEvents <- `{"type":"session.viewed","data":{"sessionID":"ses_b","idle":1798486342365}}`
+	waitTrigger()
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Beta") {
+		t.Fatalf("session.viewed must rebind despite the stale title, got (%+v, %v)", ind, err)
+	}
+
+	// Switching back: the first step of a prompt in ses_a names it.
+	st.sseEvents <- `{"type":"session.step.started","data":{"sessionID":"ses_a"}}`
+	waitTrigger()
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("session.step.started must rebind despite the stale title, got (%+v, %v)", ind, err)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}
+
+// Switching to a TUI tab whose session lives in another directory (e.g. an
+// opencode worktree) moves the TUI's whole location. With a single OpenCode
+// tab there is no attribution ambiguity, so the hinted session must be
+// fetched and displayed — and keep being displayed across polls, since the
+// stale terminal title still names a session in the old directory — until a
+// switch back supersedes it.
+func TestOpenCodePluginCrossDirectorySwitchFollowsTUILocation(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{
+			{"id": "ses_a", "title": "Alpha", "location": map[string]any{"directory": "/work/main"}},
+			{"id": "ses_w", "title": "claude CLI plugin like opencode", "location": map[string]any{"directory": "/work/worktree/plugin"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	base := tabplugin.TabContext{
+		TabID: "tab-x", Program: "opencode", Command: "opencode", CWD: "/work/main",
+		TerminalTitle: "OC | Alpha",
+	}
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected initial bind to ses_a, got (%+v, %v)", ind, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 8)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+	waitTrigger := func() {
+		t.Helper()
+		select {
+		case <-triggered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for SSE watch trigger")
+		}
+	}
+
+	// The TUI switches to the worktree tab: its session gets viewed.
+	st.sseEvents <- `{"type":"session.viewed","data":{"sessionID":"ses_w","idle":1798486342365}}`
+	waitTrigger()
+	ind, err := plug.Poll(context.Background(), base)
+	if err != nil {
+		t.Fatalf("Poll after viewed: %v", err)
+	}
+	if ind.SuggestedTitle != "claude CLI plugin like opencode" {
+		t.Fatalf("expected the worktree session's title, got %+v", ind)
+	}
+
+	// The binding must persist across polls: the stale terminal title still
+	// names Alpha and the worktree session is outside the tab's directory.
+	if ind, err := plug.Poll(context.Background(), base); err != nil || ind.SuggestedTitle != "claude CLI plugin like opencode" {
+		t.Fatalf("expected the cross-directory binding to persist, got (%+v, %v)", ind, err)
+	}
+
+	// Switching back to the home-directory session rebinds through the
+	// in-directory hint and clears the override.
+	st.sseEvents <- `{"type":"session.viewed","data":{"sessionID":"ses_a","idle":1798486342366}}`
+	waitTrigger()
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected the switch back to rebind ses_a, got (%+v, %v)", ind, err)
+	}
+	// And stays put afterwards.
+	if ind, err := plug.Poll(context.Background(), base); err != nil || !boundSession(ind, "Alpha") {
+		t.Fatalf("expected the home-directory binding to persist, got (%+v, %v)", ind, err)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}

@@ -202,15 +202,21 @@ func (m *Manager) handlePluginIndicator(tabID string, ind *tabplugin.TabIndicato
 	rt.tab.Indicator = ind.Clone()
 
 	// Adopt a plugin-suggested dynamic title (e.g. the OpenCode session name)
-	// unless the user named this tab themselves.
+	// unless the user named this tab themselves. An empty suggestion (no
+	// session bound, or a placeholder title the plugin refuses to surface)
+	// reverts the dynamic title to the running command's app name so a stale
+	// session name cannot linger after the plugin rebinds elsewhere.
 	var titleEv *TabUpdatedEvent
-	if ind != nil &&
-		ind.SuggestedTitle != "" &&
-		!rt.tab.CustomTitle &&
-		ind.SuggestedTitle != rt.tab.Title {
-		rt.tab.Title = ind.SuggestedTitle
-		ev := makeTabUpdatedEvent(rt.tab)
-		titleEv = &ev
+	if ind != nil && !rt.tab.CustomTitle {
+		title := ind.SuggestedTitle
+		if title == "" {
+			title = dynamicAppTitleLocked(rt)
+		}
+		if title != "" && title != rt.tab.Title {
+			rt.tab.Title = title
+			ev := makeTabUpdatedEvent(rt.tab)
+			titleEv = &ev
+		}
 	}
 	rt.mu.Unlock()
 
@@ -502,6 +508,18 @@ func (m *Manager) SetActiveTab(tabID string) error {
 	return nil
 }
 
+// dynamicAppTitleLocked returns the fallback dynamic title for a tab: the
+// most recent command's app name, or the positional default before any
+// command ran. Caller must hold rt.mu.
+func dynamicAppTitleLocked(rt *tabRuntime) string {
+	for i := len(rt.tab.Blocks) - 1; i >= 0; i-- {
+		if name := extractAppName(rt.tab.Blocks[i].Command); name != "" {
+			return name
+		}
+	}
+	return defaultTabTitle(rt.tab.CWD, rt.tab.Position+1)
+}
+
 // RenameTab sets a user-defined custom title on a vertical tab and persists it.
 // Passing an empty (or whitespace-only) title clears the custom name and restores
 // dynamic app-based naming.
@@ -515,17 +533,7 @@ func (m *Manager) RenameTab(tabID, title string) error {
 	rt.mu.Lock()
 	if title == "" {
 		rt.tab.CustomTitle = false
-		dynamicTitle := ""
-		for i := len(rt.tab.Blocks) - 1; i >= 0; i-- {
-			if name := extractAppName(rt.tab.Blocks[i].Command); name != "" {
-				dynamicTitle = name
-				break
-			}
-		}
-		if dynamicTitle == "" {
-			dynamicTitle = defaultTabTitle(rt.tab.CWD, rt.tab.Position+1)
-		}
-		rt.tab.Title = dynamicTitle
+		rt.tab.Title = dynamicAppTitleLocked(rt)
 	} else {
 		rt.tab.Title = title
 		rt.tab.CustomTitle = true

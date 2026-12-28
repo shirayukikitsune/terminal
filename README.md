@@ -48,18 +48,38 @@ Kitsune invokes `command` with the tab context JSON on `stdin` (and `KITSUNE_*` 
 ### OpenCode tab correlation
 
 The built-in OpenCode plugin maps each tab to a session via (in order) an
-explicit `--session`/`-s` flag, an OSC 0/2 terminal-title match, the tab's
-own previously claimed session, or the best unclaimed session in the tab's
-working directory (active first, otherwise newest). Sessions are *claimed*
-per tab, so two tabs running OpenCode in the same directory bind different
-sessions instead of mirroring the newest one, and a tab with no free session
-to claim (e.g. a fresh instance on the landing screen) shows a neutral
-"Ready" indicator rather than another tab's session. Claims are released as
-soon as a tab stops running OpenCode, when its session vanishes, or
-immediately on the service's `session.deleted` event. Two tabs can still
+explicit `--session`/`-s` flag, an OSC 0/2 terminal-title match, a switch
+hint, the tab's own previously claimed session, or the best unclaimed session
+in the tab's working directory (active first, otherwise newest). Sessions are
+*claimed* per tab, so two tabs running OpenCode in the same directory bind
+different sessions instead of mirroring the newest one, and a tab with no
+free session to claim (e.g. a fresh instance on the landing screen) shows a
+neutral "Ready" indicator rather than another tab's session. Claims are
+released as soon as a tab stops running OpenCode, when its session vanishes,
+or immediately on the service's `session.deleted` event. Two tabs can still
 legitimately share one session — when launched with the same `--session` id
-or when their terminal titles match the same session. See `resolveSession`
-in `internal/tabplugin/opencode/plugin.go` for the full ladder.
+or when their terminal titles match the same session.
+
+The plugin also follows the TUI switching sessions. The TUIs do not retitle
+the terminal when switching internal session tabs, and new sessions keep a
+`New session - <timestamp>` placeholder title until their first prompt
+generates a real one, so three signals cooperate: a specific→generic
+terminal-title transition means "the TUI left its titled session" and
+re-resolves; a `session.created` / `tui.session.select` event is a switch
+hint naming the new session; and a session activation (`session.status`
+busy, `session.execution.started`, `session.step.started` — a prompt or step
+running — or `session.viewed`, the session the TUI is displaying) overrides
+even a specific terminal title, which may be stale after a tab switch.
+In-directory hints are actionable only when a single OpenCode tab runs in
+that directory, since the events cannot say which TUI switched. A hint
+naming a session in *another* directory — the TUI switched its whole
+location, e.g. to an opencode worktree tab — is followed only by the
+single OpenCode tab overall: the session is fetched and displayed without a
+claim (claims stay directory-scoped) and stays bound until a later switch
+supersedes it. Fallback titles are never surfaced as tab titles or in
+tooltips, and an empty suggestion reverts the tab title to the command's
+app name. See `resolveSession` in `internal/tabplugin/opencode/plugin.go`
+for the full ladder.
 
 ## Development
 

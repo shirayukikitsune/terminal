@@ -23,6 +23,10 @@ const (
 	pluginID            = "opencode"
 	defaultPollInterval = 3 * time.Second
 	httpClientTimeout   = 2 * time.Second
+	// switchHintTTL is how long a session.created / tui.session.select hint
+	// stays actionable; the SSE trigger makes the owning tab poll well within
+	// it, so the TTL only bounds staleness when polls are delayed.
+	switchHintTTL = 15 * time.Second
 )
 
 // serviceConfig mirrors ~/.local/state/opencode/service.json.
@@ -111,6 +115,24 @@ type Plugin struct {
 	// at most one claim; claims are released via OnTabUnbind and when the
 	// session disappears from its directory listing.
 	claims map[string]string
+	// tabTitles tracks the last-seen terminal-title kind per tab, so a
+	// specific→generic transition ("OC | <title>" → "OpenCode") is recognized
+	// as the TUI navigating off its titled session. Guarded by mu.
+	tabTitles map[string]titleKind
+	// tabDirs remembers each bound tab's working directory, to attribute SSE
+	// switch hints to a tab when only one runs OpenCode in that directory.
+	// Guarded by mu.
+	tabDirs map[string]string
+	// switchHints records when session.created / tui.session.select /
+	// session-activation events named each session, so the owning tab's next
+	// poll can rebind to it. Guarded by mu.
+	switchHints map[string]switchHint
+	// tabOverrides records, per tab, a session outside the tab's own
+	// directory that a switch hint bound it to (the TUI switched its
+	// location to another project, e.g. an opencode worktree). Display-only:
+	// claims stay directory-scoped. Cleared when the session disappears or a
+	// later switch supersedes it. Guarded by mu.
+	tabOverrides map[string]string
 }
 
 // New creates the built-in OpenCode tab plugin using the default service discovery path.
@@ -131,6 +153,10 @@ func NewWithServicePath(servicePath string) *Plugin {
 		},
 		retrySessions: make(map[string]bool),
 		claims:        make(map[string]string),
+		tabTitles:     make(map[string]titleKind),
+		tabDirs:       make(map[string]string),
+		switchHints:   make(map[string]switchHint),
+		tabOverrides:  make(map[string]string),
 	}
 }
 
@@ -176,6 +202,8 @@ func (p *Plugin) Poll(ctx context.Context, tab tabplugin.TabContext) (*tabplugin
 		// Service not running or unavailable — fall back gracefully to default tab status.
 		return nil, nil
 	}
+
+	p.rememberTabDir(tab.TabID, tab.CWD)
 
 	activeMap, err := p.fetchActiveSessions(ctx, cfg)
 	if err != nil {
@@ -311,6 +339,9 @@ func (p *Plugin) streamEvents(ctx context.Context, cfg *serviceConfig, triggerRe
 		"session.created",
 		"session.renamed",
 		"session.deleted",
+		"tui.session.select",
+		"session.step.started",
+		"session.viewed",
 		"session.usage.updated",
 		"permission.asked",
 		"permission.replied",
@@ -361,36 +392,62 @@ func (p *Plugin) streamEvents(ctx context.Context, cfg *serviceConfig, triggerRe
 }
 
 func (p *Plugin) observeSSEPayload(payload string) {
+	// OpenCode has carried the event payload under "properties" (older
+	// servers), under "data" (current protocol), and once nested as
+	// {"type","payload":{"type","properties"}} — accept all three shapes.
 	var envelope struct {
 		Type       string          `json:"type"`
 		Properties json.RawMessage `json:"properties"`
+		Data       json.RawMessage `json:"data"`
 		Payload    struct {
 			Type       string          `json:"type"`
 			Properties json.RawMessage `json:"properties"`
+			Data       json.RawMessage `json:"data"`
 		} `json:"payload"`
 	}
 	if err := json.Unmarshal([]byte(payload), &envelope); err != nil {
 		return
 	}
-	evType := envelope.Type
 	props := envelope.Properties
+	if len(props) == 0 {
+		props = envelope.Data
+	}
+	evType := envelope.Type
 	if evType == "" && envelope.Payload.Type != "" {
 		evType = envelope.Payload.Type
 		props = envelope.Payload.Properties
+		if len(props) == 0 {
+			props = envelope.Payload.Data
+		}
 	}
 
-	// session.created / session.renamed need no claim handling here: the
-	// triggerRefresh call below makes every matched tab poll immediately, and
-	// the resolveSession ladder sorts new sessions out (claims partition
-	// them across tabs; generated titles re-point bindings via switchClaim
-	// within seconds). Pre-claiming on creation was considered and rejected:
-	// nothing in the event identifies which TUI created the session, so
-	// attribution would be a guess that mis-binds in exactly the
-	// simultaneous-creation cases it was meant to fix — for a root session
-	// created while another tab in the directory is still on the landing
-	// screen, the event cannot say whose it is, and the ladder's
-	// active/newest fallback plus title self-correction already covers it.
+	// session.renamed needs no claim handling here: the triggerRefresh call
+	// below makes every matched tab poll immediately, and generated titles
+	// re-point bindings via switchClaim within seconds. session.created,
+	// tui.session.select, and session activations (session.status busy,
+	// session.execution.started, session.step.started — a prompt or step
+	// running, i.e. the user typing in that session — or session.viewed, the
+	// session the TUI is displaying) feed switchHints instead of claiming
+	// directly: nothing in the events identifies which TUI switched, so
+	// claiming at event time would be a guess that mis-binds in exactly the
+	// simultaneous cases it was meant to fix. The hints defer attribution to
+	// each tab's poll, where the tab's own terminal title, claim state, and
+	// directory disambiguate — see resolveSession step 3.
 	switch evType {
+	case "session.created", "tui.session.select":
+		var info struct {
+			SessionID string `json:"sessionID"`
+		}
+		if json.Unmarshal(props, &info) == nil && info.SessionID != "" {
+			p.noteSwitchHint(info.SessionID, false)
+		}
+	case "session.execution.started", "session.step.started", "session.viewed":
+		var info struct {
+			SessionID string `json:"sessionID"`
+		}
+		if json.Unmarshal(props, &info) == nil && info.SessionID != "" {
+			p.noteSwitchHint(info.SessionID, true)
+		}
 	case "session.retry.scheduled":
 		var info struct {
 			SessionID string `json:"sessionID"`
@@ -407,6 +464,9 @@ func (p *Plugin) observeSSEPayload(payload string) {
 		}
 		if json.Unmarshal(props, &info) == nil && info.SessionID != "" {
 			p.setRetrying(info.SessionID, info.Status.Type == "retry")
+			if info.Status.Type == "busy" {
+				p.noteSwitchHint(info.SessionID, true)
+			}
 		}
 	case "session.idle", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted":
 		var info struct {
@@ -523,19 +583,36 @@ func (p *Plugin) fetchActiveSessions(ctx context.Context, cfg *serviceConfig) (m
 //  2. Sessions located in the tab's working directory — raw path first, then
 //     the symlink-resolved path — filtered to root sessions (ParentID empty;
 //     subagents never match directly).
-//  3. An OSC 0/2 terminal-title match (exact, then prefix/contains) — the
+//  3. A switch hint: a session.created, tui.session.select, or
+//     session-activation (session.status busy, session.execution.started,
+//     session.step.started — a prompt or step running — or session.viewed,
+//     the session the TUI is displaying) SSE event recently named a session,
+//     and this tab is the only OpenCode tab that could own it — the hinted
+//     session is the one this tab's TUI just switched to. An activation
+//     hint may override even a specific terminal title, because the TUIs do
+//     not retitle when switching internal session tabs and a cached title
+//     can name a session the TUI left; creation and control hints yield to
+//     a specific title, which is fresh evidence the TUI did not switch. A
+//     hint naming a session in another directory means the TUI switched its
+//     location to another project: the session is displayed without a
+//     claim (claims stay directory-scoped) and remembered as the tab's
+//     override until a later switch supersedes it.
+//  4. An OSC 0/2 terminal-title match (exact, then prefix/contains) — the
 //     strongest evidence of which session this TUI currently displays. Binds
 //     even when another tab holds the claim (two tabs can genuinely run the
 //     same session, e.g. via `opencode continue`), but only takes over the
 //     claim when it is free, so identical titles never ping-pong a claim
 //     between tabs.
-//  4. This tab's own surviving claim (sticky): keeps a tab bound to its
-//     session even when newer sessions later appear in the directory.
-//  5. The best unclaimed candidate — active first, otherwise the newest —
+//  5. This tab's own surviving claim (sticky): keeps a tab bound to its
+//     session even when newer sessions later appear in the directory —
+//     unless the terminal title just went from specific to generic, which
+//     means the TUI navigated off its titled session (typically to a freshly
+//     created one); the claim is released and resolution continues instead.
+//  6. The best unclaimed candidate — active first, otherwise the newest —
 //     claimed for this tab. Claims partition a directory's sessions across
 //     the tabs running there, so two tabs never mirror the same session by
 //     accident.
-//  6. Every candidate is claimed by another tab and nothing matches: the tab
+//  7. Every candidate is claimed by another tab and nothing matches: the tab
 //     has no session of its own (fresh instance on the landing screen, or
 //     its session was deleted) — resolve to nil so the tab shows "Ready"
 //     instead of another tab's session.
@@ -550,6 +627,10 @@ func (p *Plugin) resolveSession(
 	tab tabplugin.TabContext,
 	activeMap map[string]bool,
 ) (*sessionInfo, string, error) {
+	// Track the title kind on every resolve — whichever step wins below — so
+	// a specific→generic transition is never missed.
+	titleSwitched := p.observeTabTitle(tab.TabID, tab.TerminalTitle)
+
 	// 1. Explicit --session / -s flag in command line.
 	if explicitID := extractSessionFlag(tab.Command); explicitID != "" {
 		var resp sessionSingleResponse
@@ -603,7 +684,34 @@ func (p *Plugin) resolveSession(
 	// (deleted or moved) and find its surviving claim for sticky binding.
 	sticky := p.reconcileClaims(tab.TabID, roots)
 
-	// 3. Match OSC 0/2 terminal title against session titles.
+	// 3. Switch hint from a session.created / tui.session.select /
+	// session-activation SSE event: the hinted session is the one this tab's
+	// TUI just switched to. An activation hint (a prompt or step running, or
+	// the session being viewed) may override even a specific terminal title,
+	// because the TUIs do not retitle when switching internal session tabs,
+	// so a cached title can name a session the TUI has already left. A hint
+	// naming a session outside this directory means the TUI switched its
+	// location to another project (e.g. an opencode worktree): display it
+	// without claiming and keep it via the tab override until a later switch
+	// supersedes it.
+	if hinted, inDirectory := p.switchHintSession(ctx, cfg, roots, tab); hinted != nil {
+		switch {
+		case inDirectory && p.switchClaim(hinted.ID, tab.TabID):
+			p.setTabOverride(tab.TabID, "")
+			return hinted, matchedDir, nil
+		case !inDirectory:
+			p.setTabOverride(tab.TabID, hinted.ID)
+			return hinted, hinted.Location.Directory, nil
+		}
+	}
+
+	// 3.5 An established out-of-directory binding: keep displaying the
+	// session the TUI switched to while it exists.
+	if s := p.tabOverrideSession(ctx, cfg, tab); s != nil {
+		return s, s.Location.Directory, nil
+	}
+
+	// 4. Match OSC 0/2 terminal title against session titles.
 	if cleanTitle := normalizeOpenCodeTitle(tab.TerminalTitle); cleanTitle != "" {
 		// Prefer exact case-insensitive title match first.
 		for i := range roots {
@@ -623,20 +731,275 @@ func (p *Plugin) resolveSession(
 		}
 	}
 
-	// 4. Sticky claim: stay bound to the session this tab already owns.
+	// 5. Sticky claim: stay bound to the session this tab already owns —
+	// unless the TUI's title just went generic ("OC | <title>" → "OpenCode"),
+	// meaning it navigated off its titled session (typically to a freshly
+	// created one). Release the claim and let the fallback below re-resolve
+	// instead of showing a stale session.
 	if sticky != nil {
-		return sticky, matchedDir, nil
+		if titleSwitched {
+			p.releaseTabClaims(tab.TabID)
+		} else {
+			return sticky, matchedDir, nil
+		}
 	}
 
-	// 5. Claim the best unclaimed session in this directory (active first,
+	// 6. Claim the best unclaimed session in this directory (active first,
 	// otherwise the newest; the API returns newest first).
 	if s := p.claimBestUnclaimed(roots, activeMap, tab.TabID); s != nil {
 		return s, matchedDir, nil
 	}
 
-	// 6. Every candidate is claimed by another tab and no title match: this
+	// 7. Every candidate is claimed by another tab and no title match: this
 	// tab has no session of its own.
 	return nil, tab.CWD, nil
+}
+
+// titleKind classifies a tab's terminal title for switch detection.
+type titleKind int
+
+const (
+	// titleKindNone: no title set (fresh TUI, or suspended for $EDITOR, which
+	// clears it).
+	titleKindNone titleKind = iota
+	// titleKindGeneric: "OpenCode"/"OC" — the TUI is on the home route or a
+	// fallback-titled session, so the title carries no session identity.
+	titleKindGeneric
+	// titleKindSpecific: "OC | <session title>" — identifies the session the
+	// TUI currently displays.
+	titleKindSpecific
+)
+
+// classifyTerminalTitle maps a raw OSC 0/2 title onto titleKind. The OpenCode
+// TUI sends "OC | <title>" while a titled session is displayed, and the
+// generic "OpenCode" on the home route and for fallback-titled sessions
+// ("New session - <stamp>"), so a generic title means "not on a titled
+// session" rather than "no information".
+func classifyTerminalTitle(raw string) titleKind {
+	t := strings.TrimSpace(raw)
+	if t == "" {
+		return titleKindNone
+	}
+	if normalizeOpenCodeTitle(t) == "" {
+		return titleKindGeneric
+	}
+	return titleKindSpecific
+}
+
+// observeTabTitle records the tab's current title kind and reports whether the
+// TUI just switched from a titled session to an untitled one (specific →
+// generic) — typically a freshly created session, which keeps its fallback
+// title until the first prompt generates a real one. Generic → generic is
+// deliberately not a switch: without a positive signal the sticky claim
+// holds, so bindings never flap between polls while a TUI sits on an
+// untitled session.
+func (p *Plugin) observeTabTitle(tabID, rawTitle string) bool {
+	kind := classifyTerminalTitle(rawTitle)
+	p.mu.Lock()
+	prev := p.tabTitles[tabID]
+	p.tabTitles[tabID] = kind
+	p.mu.Unlock()
+	return prev == titleKindSpecific && kind == titleKindGeneric
+}
+
+// rememberTabDir records a bound tab's working directory for switch-hint
+// attribution; cleared by OnTabUnbind.
+func (p *Plugin) rememberTabDir(tabID, cwd string) {
+	p.mu.Lock()
+	p.tabDirs[tabID] = cwd
+	p.mu.Unlock()
+}
+
+// switchHint records when an SSE event named a session as the one a TUI
+// switched to, and whether that came from user activity (a prompt starting
+// in the session) rather than a creation or control event.
+type switchHint struct {
+	at         time.Time
+	activation bool
+}
+
+// noteSwitchHint records that an event named this session, so the owning
+// tab's next poll can rebind to it.
+func (p *Plugin) noteSwitchHint(sessionID string, activation bool) {
+	p.mu.Lock()
+	p.switchHints[sessionID] = switchHint{at: time.Now(), activation: activation}
+	for sid, hint := range p.switchHints {
+		if time.Since(hint.at) > switchHintTTL {
+			delete(p.switchHints, sid)
+		}
+	}
+	p.mu.Unlock()
+}
+
+// switchHintSession returns the session a recent switch-hint event pointed
+// at, when it is actionable for this tab, and whether that session lives in
+// the tab's own directory listing. In-directory hints need this tab to be
+// the sole OpenCode tab in that directory. Hints naming a session elsewhere
+// — the TUI switched its location to another project, e.g. an opencode
+// worktree — cannot be directory-scoped, so they need this tab to be the
+// only OpenCode tab at all. Activation hints (a prompt or step running, or
+// the session being viewed) override even a specific terminal title, because
+// the TUIs do not retitle when switching internal session tabs, so a cached
+// title can name a session the TUI left; creation and control hints yield to
+// a specific title, which is fresh evidence this TUI did not switch.
+func (p *Plugin) switchHintSession(
+	ctx context.Context,
+	cfg *serviceConfig,
+	roots []sessionInfo,
+	tab tabplugin.TabContext,
+) (*sessionInfo, bool) {
+	specificTitle := classifyTerminalTitle(tab.TerminalTitle) == titleKindSpecific
+
+	p.mu.Lock()
+	// Sole-tab attribution: how many OpenCode-bound tabs share this tab's
+	// working directory, and is this the only OpenCode tab at all.
+	candidates := candidateDirectories(tab.CWD)
+	inDirTabs := 0
+	for _, dir := range p.tabDirs {
+		for _, c := range candidates {
+			if dir == c {
+				inDirTabs++
+				break
+			}
+		}
+	}
+	soleInDir := inDirTabs <= 1
+	soleAnywhere := len(p.tabDirs) <= 1
+
+	// Several sessions can carry fresh hints (e.g. a viewed mark from one
+	// switch, then a prompt starting after switching back) — the most recent
+	// hint names the session the TUI switched to last, across both scopes.
+	inRoots := make(map[string]int, len(roots))
+	for i := range roots {
+		inRoots[roots[i].ID] = i
+	}
+	var inDirBest *sessionInfo
+	var inDirAt time.Time
+	var outID string
+	var outAt time.Time
+	for sid, hint := range p.switchHints {
+		if time.Since(hint.at) > switchHintTTL {
+			continue
+		}
+		if !hint.activation && specificTitle {
+			continue
+		}
+		if idx, ok := inRoots[sid]; ok {
+			if !soleInDir {
+				continue
+			}
+			if owner, claimed := p.claims[sid]; claimed && owner != tab.TabID {
+				continue
+			}
+			if inDirBest == nil || hint.at.After(inDirAt) {
+				s := roots[idx]
+				inDirBest = &s
+				inDirAt = hint.at
+			}
+		} else {
+			if !soleAnywhere {
+				continue
+			}
+			if outID == "" || hint.at.After(outAt) {
+				outID = sid
+				outAt = hint.at
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	// The newest hint wins across both scopes: a switch away followed by a
+	// switch back within the TTL must end on the later one.
+	if outID != "" && (inDirBest == nil || outAt.After(inDirAt)) {
+		if s, err := p.fetchSessionByID(ctx, cfg, outID); err == nil && s != nil && s.ParentID == "" {
+			return s, false
+		}
+		// Unknown, deleted, or subagent session (or a transient fetch
+		// failure): fall back to the in-directory candidate, if any.
+	}
+	if inDirBest != nil {
+		return inDirBest, true
+	}
+	return nil, false
+}
+
+// setTabOverride records or clears a tab's out-of-directory display binding.
+func (p *Plugin) setTabOverride(tabID, sessionID string) {
+	p.mu.Lock()
+	if sessionID == "" {
+		delete(p.tabOverrides, tabID)
+	} else {
+		p.tabOverrides[tabID] = sessionID
+	}
+	p.mu.Unlock()
+}
+
+// tabOverrideSession returns the out-of-directory session a previous switch
+// hint bound the tab to, re-fetched live for the indicator; nil when none is
+// active. A deleted session clears the override and lets the normal ladder
+// take over; transient fetch errors keep it for the next poll.
+func (p *Plugin) tabOverrideSession(ctx context.Context, cfg *serviceConfig, tab tabplugin.TabContext) *sessionInfo {
+	p.mu.Lock()
+	sid := p.tabOverrides[tab.TabID]
+	p.mu.Unlock()
+	if sid == "" {
+		return nil
+	}
+	s, err := p.fetchSessionByID(ctx, cfg, sid)
+	if err != nil {
+		return nil
+	}
+	if s == nil {
+		p.setTabOverride(tab.TabID, "")
+		return nil
+	}
+	return s
+}
+
+// fetchSessionByID fetches a single session by ID; (nil, nil) when it does
+// not exist.
+func (p *Plugin) fetchSessionByID(ctx context.Context, cfg *serviceConfig, sessionID string) (*sessionInfo, error) {
+	var resp sessionSingleResponse
+	if err := p.doJSON(ctx, cfg, cfg.URL+"/api/session/"+url.PathEscape(sessionID), &resp); err != nil {
+		return nil, err
+	}
+	if resp.Data.ID == "" {
+		return nil, nil
+	}
+	s := resp.Data
+	return &s, nil
+}
+
+// isFallbackSessionTitle reports whether title is OpenCode's generated
+
+// isFallbackSessionTitle reports whether title is OpenCode's generated
+// placeholder ("New session - <ISO stamp>" or "Child session - …"), which
+// exists only until the first prompt generates a real title. Mirrors the
+// TUI's own check so such titles are never surfaced as tab titles or
+// tooltips.
+func isFallbackSessionTitle(title string) bool {
+	var stamp string
+	if s, ok := strings.CutPrefix(title, "New session - "); ok {
+		stamp = s
+	} else if s, ok := strings.CutPrefix(title, "Child session - "); ok {
+		stamp = s
+	} else {
+		return false
+	}
+	const shape = "dddd-dd-ddTdd:dd:dd.dddZ"
+	if len(stamp) != len(shape) {
+		return false
+	}
+	for i := range stamp {
+		if shape[i] == 'd' {
+			if stamp[i] < '0' || stamp[i] > '9' {
+				return false
+			}
+		} else if stamp[i] != shape[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // switchClaim atomically releases every claim held by tabID and claims
@@ -741,6 +1104,11 @@ func (p *Plugin) claimBestUnclaimed(candidates []sessionInfo, activeMap map[stri
 // plugin (command finished, tab closed, or rebound to another plugin), so its
 // sessions become claimable by other tabs in the same directory.
 func (p *Plugin) OnTabUnbind(tabID string) {
+	p.mu.Lock()
+	delete(p.tabTitles, tabID)
+	delete(p.tabDirs, tabID)
+	delete(p.tabOverrides, tabID)
+	p.mu.Unlock()
 	p.releaseTabClaims(tabID)
 }
 
@@ -890,7 +1258,7 @@ func buildIndicator(
 		names := make([]string, 0, len(runningSubagents))
 		for _, sub := range runningSubagents {
 			t := strings.TrimSpace(sub.Title)
-			if t == "" {
+			if t == "" || isFallbackSessionTitle(t) {
 				t = sub.Agent
 			}
 			if t == "" {
@@ -935,6 +1303,12 @@ func buildIndicator(
 	}
 
 	sessionTitle := strings.TrimSpace(root.Title)
+	if isFallbackSessionTitle(sessionTitle) {
+		// Placeholder titles ("New session - <stamp>") exist only until the
+		// first prompt generates a real one; never surface them as tab
+		// titles or in tooltips.
+		sessionTitle = ""
+	}
 
 	var tipLines []string
 	tipLines = append(tipLines, "OpenCode")

@@ -162,4 +162,22 @@ func TestHandlePluginIndicatorAppliesSuggestedTitle(t *testing.T) {
 	if title != "Refactor toolbar" || !custom {
 		t.Fatalf("custom title must not be overridden, got %q custom=%v", title, custom)
 	}
+
+	// Clearing the custom name and then receiving no suggestion (the plugin
+	// rebound to a fallback-titled session) reverts the dynamic title to the
+	// command's app name instead of leaving the stale session name.
+	rt.mu.Lock()
+	rt.tab.CustomTitle = false
+	rt.tab.Blocks = []Block{{ID: "blk-1", Status: BlockStatusRunning, Command: "opencode"}}
+	rt.mu.Unlock()
+	m.handlePluginIndicator("tab-t", &tabplugin.TabIndicator{
+		PluginID: "opencode",
+		Summary:  "Working",
+	})
+	rt.mu.Lock()
+	title = rt.tab.Title
+	rt.mu.Unlock()
+	if title != "opencode" {
+		t.Fatalf("empty suggestion must revert the dynamic title to the app name, got %q", title)
+	}
 }
