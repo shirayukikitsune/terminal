@@ -10,6 +10,7 @@ import {
   type TabUpdatedEvent,
 } from "../../bindings/kitsune.com.br/terminal/internal/session/models";
 import { ptyBus } from "./ptyBus";
+import { terminalRegistry } from "./terminalRegistry";
 
 interface TerminalStore {
   tabs: Tab[];
@@ -91,6 +92,7 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   closeTab: async (tabId: string) => {
     try {
       const ws = await TerminalService.CloseTab(tabId);
+      terminalRegistry.disposeTab(tabId);
       const tabs = (ws.tabs ?? []).map(normalizeTab);
       const activeTabId = ws.activeTabId || tabs[0]?.id || "";
       set((state) => {
@@ -134,6 +136,9 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   restartTab: async (tabId: string) => {
     try {
       await TerminalService.RestartTab(tabId);
+      // The old shell (and any running block's terminal) is gone; tear the
+      // live xterm down so it does not linger parked with dead content.
+      terminalRegistry.disposeTab(tabId);
     } catch (err) {
       set({ error: err instanceof Error ? err.message : String(err) });
     }
@@ -277,6 +282,8 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
   onBlockUpdated: (ev: BlockUpdatedEvent) => {
     if (ev.block.status === BlockStatus.BlockStatusFinished) {
       ptyBus.clearBlock(ev.tabId, ev.block.id);
+      // The block renders static AnsiOutput now; its live terminal is dead.
+      terminalRegistry.dispose(ev.tabId, ev.block.id);
     }
     set((state) => ({
       tabs: state.tabs.map((t) => {
