@@ -95,3 +95,27 @@ func TestScannerPreservesOtherOSC(t *testing.T) {
 		t.Fatalf("output=%q, want %q", out.String(), string(input))
 	}
 }
+
+func TestScannerOSC0AndOSC2Title(t *testing.T) {
+	sc := NewScanner()
+	input := []byte("pre\x1b]0;OC | My Session\x07mid\x1b]2;Second Title\x1b\\post")
+	events := sc.Feed(input)
+
+	var titles []string
+	var out bytes.Buffer
+	for _, ev := range events {
+		switch ev.Kind {
+		case EventTitle:
+			titles = append(titles, ev.Title)
+		case EventOutput:
+			out.Write(ev.Data)
+		}
+	}
+
+	if len(titles) != 2 || titles[0] != "OC | My Session" || titles[1] != "Second Title" {
+		t.Fatalf("titles=%#v, want [OC | My Session, Second Title]", titles)
+	}
+	if out.String() != string(input) {
+		t.Fatalf("output=%q, want raw bytes preserved %q", out.String(), string(input))
+	}
+}

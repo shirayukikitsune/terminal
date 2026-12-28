@@ -15,6 +15,7 @@ declare module "@wailsio/runtime" {
             "terminal:block-created": session$0.BlockCreatedEvent;
             "terminal:block-updated": session$0.BlockUpdatedEvent;
             "terminal:pty-output": session$0.PtyOutputEvent;
+            "terminal:tab-indicator": session$0.TabIndicatorEvent;
             "terminal:tab-updated": session$0.TabUpdatedEvent;
         }
     }

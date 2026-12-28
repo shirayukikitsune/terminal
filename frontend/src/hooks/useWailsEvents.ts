@@ -4,12 +4,14 @@ import {
   TerminalBlockCreated,
   TerminalBlockUpdated,
   TerminalPtyOutput,
+  TerminalTabIndicator,
   TerminalTabUpdated,
 } from "../../bindings/events";
 import type {
   BlockCreatedEvent,
   BlockUpdatedEvent,
   PtyOutputEvent,
+  TabIndicatorEvent,
   TabUpdatedEvent,
 } from "../../bindings/kitsune.com.br/terminal/internal/session/models";
 import { ptyBus } from "../store/ptyBus";
@@ -19,8 +21,11 @@ export function useWailsEvents(): void {
   const onBlockCreated = useTerminalStore((s) => s.onBlockCreated);
   const onBlockUpdated = useTerminalStore((s) => s.onBlockUpdated);
   const onTabUpdated = useTerminalStore((s) => s.onTabUpdated);
+  const onTabIndicator = useTerminalStore((s) => s.onTabIndicator);
 
   useEffect(() => {
+    ptyBus.ensureConnected();
+
     const offPty = Events.On(TerminalPtyOutput, (ev) => {
       const payload = ev.data as PtyOutputEvent;
       if (payload && payload.tabId && payload.data) {
@@ -49,11 +54,19 @@ export function useWailsEvents(): void {
       }
     });
 
+    const offIndicator = Events.On(TerminalTabIndicator, (ev) => {
+      const payload = ev.data as TabIndicatorEvent;
+      if (payload && payload.tabId) {
+        onTabIndicator(payload);
+      }
+    });
+
     return () => {
       offPty();
       offCreated();
       offUpdated();
       offTab();
+      offIndicator();
     };
-  }, [onBlockCreated, onBlockUpdated, onTabUpdated]);
+  }, [onBlockCreated, onBlockUpdated, onTabUpdated, onTabIndicator]);
 }

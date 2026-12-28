@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   Check,
   CheckCircle2,
@@ -28,13 +28,13 @@ interface CommandBlockProps {
   block: Block;
   isAltScreen: boolean;
   canRerun: boolean;
-  onToggleCollapse: () => void;
-  onRerun: (command: string) => void;
-  onDelete: () => void;
-  onInterrupt: () => void;
+  onToggleCollapse: (tabId: string, blockId: string) => void;
+  onRerun: (tabId: string, command: string) => void;
+  onDelete: (tabId: string, blockId: string) => void;
+  onInterrupt: (tabId: string) => void;
 }
 
-export function CommandBlock({
+export const CommandBlock = memo(function CommandBlock({
   tabId,
   block,
   isAltScreen,
@@ -48,8 +48,7 @@ export function CommandBlock({
 
   const isRunning = block.status !== BlockStatus.BlockStatusFinished;
   const isFullscreen = isRunning && isAltScreen;
-  const plainOutput = isRunning ? "" : stripAnsi(block.output);
-  const hasCopyableOutput = plainOutput.trim().length > 0;
+  const hasCopyableOutput = !isRunning && block.output.length > 0;
   const isFailed =
     block.status === BlockStatus.BlockStatusFinished &&
     block.exitCode !== null &&
@@ -84,7 +83,7 @@ export function CommandBlock({
       {/* Block Header */}
       <div
         onClick={() => {
-          if (!isRunning) onToggleCollapse();
+          if (!isRunning) onToggleCollapse(tabId, block.id);
         }}
         className={`flex items-center gap-2 px-3 py-2 bg-[#161c26]/90 border-b ${
           block.isCollapsed && !isRunning
@@ -98,7 +97,7 @@ export function CommandBlock({
           disabled={isRunning}
           onClick={(e) => {
             e.stopPropagation();
-            if (!isRunning) onToggleCollapse();
+            if (!isRunning) onToggleCollapse(tabId, block.id);
           }}
           title={
             isRunning
@@ -195,7 +194,7 @@ export function CommandBlock({
           {isRunning ? (
             <button
               type="button"
-              onClick={onInterrupt}
+              onClick={() => onInterrupt(tabId)}
               title="Send Ctrl+C (interrupt)"
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 text-[11px] font-medium transition-colors"
             >
@@ -219,7 +218,12 @@ export function CommandBlock({
               <button
                 type="button"
                 disabled={!hasCopyableOutput}
-                onClick={() => void copyText(plainOutput, "out")}
+                onClick={() => {
+                  const plain = stripAnsi(block.output);
+                  if (plain.trim().length > 0) {
+                    void copyText(plain, "out");
+                  }
+                }}
                 title="Copy plain-text output"
                 className="p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-white/[0.08] disabled:opacity-30 disabled:pointer-events-none transition-colors"
               >
@@ -232,7 +236,7 @@ export function CommandBlock({
               <button
                 type="button"
                 disabled={!canRerun}
-                onClick={() => onRerun(block.command)}
+                onClick={() => onRerun(tabId, block.command)}
                 title="Re-run command"
                 className="p-1 rounded text-slate-400 hover:text-orange-300 hover:bg-orange-500/15 disabled:opacity-30 disabled:pointer-events-none transition-colors"
               >
@@ -240,7 +244,7 @@ export function CommandBlock({
               </button>
               <button
                 type="button"
-                onClick={onDelete}
+                onClick={() => onDelete(tabId, block.id)}
                 title="Delete block"
                 className="p-1 rounded text-slate-400 hover:text-rose-300 hover:bg-rose-500/15 transition-colors"
               >
@@ -280,4 +284,4 @@ export function CommandBlock({
       )}
     </section>
   );
-}
+});

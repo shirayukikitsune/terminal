@@ -11,6 +11,7 @@ import (
 	"time"
 
 	creackpty "github.com/creack/pty"
+	"golang.org/x/sys/unix"
 )
 
 type unixPTY struct {
@@ -89,6 +90,21 @@ func (p *unixPTY) PID() int {
 		return p.cmd.Process.Pid
 	}
 	return 0
+}
+
+func (p *unixPTY) ForegroundPGID() int {
+	p.mu.Lock()
+	if p.closed || p.ptmx == nil {
+		p.mu.Unlock()
+		return 0
+	}
+	fd := int(p.ptmx.Fd())
+	pgid, err := unix.IoctlGetInt(fd, unix.TIOCGPGRP)
+	p.mu.Unlock()
+	if err != nil || pgid < 0 {
+		return 0
+	}
+	return pgid
 }
 
 func (p *unixPTY) Close() error {

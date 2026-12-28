@@ -1,10 +1,9 @@
-import { useEffect, useRef } from "react";
+import { memo, useEffect, useRef } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { WebglAddon } from "@xterm/addon-webgl";
-import * as TerminalService from "../../../bindings/kitsune.com.br/terminal/services/terminalservice";
 import { ptyBus } from "../../store/ptyBus";
 
 interface ActiveTerminalProps {
@@ -37,7 +36,15 @@ const XTERM_THEME = {
   brightWhite: "#f8fafc",
 };
 
-export function ActiveTerminal({
+const MAX_WHEEL_STEPS_PER_EVENT = 10;
+const WHEEL_RESET_GAP_MS = 150;
+
+interface XTermCoreInternal {
+  coreMouseService?: { activeEncoding?: string };
+  _writeBuffer?: { handleUserInput?: () => void };
+}
+
+export const ActiveTerminal = memo(function ActiveTerminal({
   tabId,
   blockId,
   fullscreen,
@@ -45,10 +52,16 @@ export function ActiveTerminal({
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
+  const lastSizeRef = useRef<{ rows: number; cols: number }>({
+    rows: 0,
+    cols: 0,
+  });
 
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
+
+    ptyBus.ensureConnected();
 
     const term = new XTerm({
       fontFamily:
@@ -90,44 +103,180 @@ export function ActiveTerminal({
 
     termRef.current = term;
     fitRef.current = fitAddon;
+    lastSizeRef.current = { rows: 0, cols: 0 };
 
     const syncSize = () => {
       try {
         fitAddon.fit();
-        if (term.rows > 0 && term.cols > 0) {
-          void TerminalService.Resize(tabId, term.rows, term.cols);
+        if (
+          term.rows > 0 &&
+          term.cols > 0 &&
+          (term.rows !== lastSizeRef.current.rows ||
+            term.cols !== lastSizeRef.current.cols)
+        ) {
+          lastSizeRef.current = { rows: term.rows, cols: term.cols };
+          ptyBus.sendResize(tabId, term.rows, term.cols);
         }
       } catch {
         // Element may not have layout dimensions yet.
       }
     };
 
+    // Custom wheel handler for responsive macOS trackpad & wheel scrolling in
+    // interactive TUIs. xterm.js v6 dampens trackpad deltas by 0.3x and clamps
+    // every wheel event to at most 1 scroll sequence; this accumulates smoothly
+    // and sends multi-line fast swipes in a single batched binary frame.
+    let wheelAccum = 0;
+    let lastWheelTs = 0;
+    const screenEl = term.element?.querySelector(
+      ".xterm-screen"
+    ) as HTMLElement | null;
+
+    term.attachCustomWheelEventHandler((ev: WheelEvent) => {
+      if (ev.deltaY === 0 || ev.shiftKey) {
+        return true;
+      }
+
+      const mouseMode = term.modes.mouseTrackingMode;
+      const wantsMouseWheel =
+        mouseMode === "vt200" || mouseMode === "drag" || mouseMode === "any";
+      const isAltBuffer = term.buffer.active.type === "alternate";
+
+      if (!wantsMouseWheel && !isAltBuffer) {
+        return true;
+      }
+
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      if (
+        (wheelAccum !== 0 && Math.sign(ev.deltaY) !== Math.sign(wheelAccum)) ||
+        ev.timeStamp - lastWheelTs > WHEEL_RESET_GAP_MS
+      ) {
+        wheelAccum = 0;
+      }
+      lastWheelTs = ev.timeStamp;
+
+      const rect = (screenEl ?? term.element)?.getBoundingClientRect();
+      const cellHeight =
+        rect && rect.height > 0 && term.rows > 0
+          ? rect.height / term.rows
+          : 16;
+
+      let steps = 0;
+      if (ev.deltaMode === WheelEvent.DOM_DELTA_PIXEL) {
+        const pixelsPerStep = Math.max(cellHeight * 1.4, 18);
+        wheelAccum += ev.deltaY / pixelsPerStep;
+        steps = Math.trunc(wheelAccum);
+        wheelAccum -= steps;
+      } else if (ev.deltaMode === WheelEvent.DOM_DELTA_LINE) {
+        wheelAccum += ev.deltaY;
+        steps = Math.trunc(wheelAccum);
+        wheelAccum -= steps;
+      } else if (ev.deltaMode === WheelEvent.DOM_DELTA_PAGE) {
+        steps =
+          Math.sign(ev.deltaY) * Math.max(1, Math.floor(term.rows / 2));
+        wheelAccum = 0;
+      }
+
+      if (steps === 0) {
+        return false;
+      }
+
+      const count = Math.min(Math.abs(steps), MAX_WHEEL_STEPS_PER_EVENT);
+      const scrollUp = steps < 0;
+      const core = (term as unknown as { _core?: XTermCoreInternal })._core;
+
+      if (wantsMouseWheel) {
+        const cellWidth =
+          rect && rect.width > 0 && term.cols > 0
+            ? rect.width / term.cols
+            : 8;
+        const relX = rect ? ev.clientX - rect.left : 0;
+        const relY = rect ? ev.clientY - rect.top : 0;
+        const col = Math.max(
+          1,
+          Math.min(term.cols, Math.floor(relX / cellWidth) + 1)
+        );
+        const row = Math.max(
+          1,
+          Math.min(term.rows, Math.floor(relY / cellHeight) + 1)
+        );
+        const code =
+          (ev.ctrlKey ? 16 : 0) |
+          (ev.altKey ? 8 : 0) |
+          (ev.shiftKey ? 4 : 0) |
+          64 |
+          (scrollUp ? 0 : 1);
+
+        const encoding = core?.coreMouseService?.activeEncoding ?? "DEFAULT";
+        if (encoding === "SGR") {
+          ptyBus.sendInput(tabId, `\x1b[<${code};${col};${row}M`.repeat(count));
+        } else if (encoding === "SGR_PIXELS") {
+          const px = Math.max(1, Math.round(relX));
+          const py = Math.max(1, Math.round(relY));
+          ptyBus.sendInput(tabId, `\x1b[<${code};${px};${py}M`.repeat(count));
+        } else if (code + 32 <= 255 && col + 32 <= 255 && row + 32 <= 255) {
+          const seq = `\x1b[M${String.fromCharCode(
+            code + 32,
+            col + 32,
+            row + 32
+          )}`;
+          ptyBus.sendBinaryInput(tabId, seq.repeat(count));
+        }
+      } else {
+        const prefix = term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[";
+        const seq = `${prefix}${scrollUp ? "A" : "B"}`;
+        ptyBus.sendInput(tabId, seq.repeat(count));
+      }
+
+      // Hint xterm's WriteBuffer to parse the immediate response synchronously.
+      core?._writeBuffer?.handleUserInput?.();
+      return false;
+    });
+
     // Fit on next animation frame once DOM layout settles.
-    const rafId = requestAnimationFrame(() => {
+    let resizeRafId: number | null = requestAnimationFrame(() => {
+      resizeRafId = null;
       syncSize();
       term.focus();
     });
 
     const inputDisposable = term.onData((data) => {
-      void TerminalService.WriteInput(tabId, data);
+      ptyBus.sendInput(tabId, data);
     });
 
-    const unsubBus = ptyBus.subscribe(tabId, blockId, (incomingBlockId, data) => {
-      if (incomingBlockId === blockId) {
-        term.write(data);
-      }
+    const binaryDisposable = term.onBinary((data) => {
+      ptyBus.sendBinaryInput(tabId, data);
     });
+
+    const unsubBus = ptyBus.subscribe(
+      tabId,
+      blockId,
+      (incomingBlockId, data) => {
+        if (incomingBlockId === blockId) {
+          term.write(data);
+        }
+      }
+    );
 
     const ro = new ResizeObserver(() => {
-      syncSize();
+      if (resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        syncSize();
+      });
     });
     ro.observe(el);
 
     return () => {
-      cancelAnimationFrame(rafId);
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+      }
       ro.disconnect();
       unsubBus();
       inputDisposable.dispose();
+      binaryDisposable.dispose();
       webglAddon?.dispose();
       term.dispose();
       termRef.current = null;
@@ -142,7 +291,13 @@ export function ActiveTerminal({
         fitRef.current?.fit();
         const term = termRef.current;
         if (term && term.rows > 0 && term.cols > 0) {
-          void TerminalService.Resize(tabId, term.rows, term.cols);
+          if (
+            term.rows !== lastSizeRef.current.rows ||
+            term.cols !== lastSizeRef.current.cols
+          ) {
+            lastSizeRef.current = { rows: term.rows, cols: term.cols };
+            ptyBus.sendResize(tabId, term.rows, term.cols);
+          }
           term.focus();
         }
       } catch {
@@ -163,4 +318,4 @@ export function ActiveTerminal({
       }
     />
   );
-}
+});

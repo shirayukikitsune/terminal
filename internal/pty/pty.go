@@ -23,4 +23,5 @@ type PTY interface {
 	Resize(size Size) error
 	Wait() error
 	PID() int
+	ForegroundPGID() int
 }

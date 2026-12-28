@@ -6,6 +6,7 @@ import {
   type BlockCreatedEvent,
   type BlockUpdatedEvent,
   type Tab,
+  type TabIndicatorEvent,
   type TabUpdatedEvent,
 } from "../../bindings/kitsune.com.br/terminal/internal/session/models";
 import { ptyBus } from "./ptyBus";
@@ -39,6 +40,7 @@ interface TerminalStore {
   onBlockCreated: (ev: BlockCreatedEvent) => void;
   onBlockUpdated: (ev: BlockUpdatedEvent) => void;
   onTabUpdated: (ev: TabUpdatedEvent) => void;
+  onTabIndicator: (ev: TabIndicatorEvent) => void;
 }
 
 function normalizeTab(t: Tab): Tab {
@@ -302,6 +304,20 @@ export const useTerminalStore = create<TerminalStore>((set, get) => ({
               status: ev.status,
               altScreen: ev.altScreen,
               lastExitCode: ev.lastExitCode,
+              program: ev.program,
+            }
+      ),
+    }));
+  },
+
+  onTabIndicator: (ev: TabIndicatorEvent) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id !== ev.tabId
+          ? t
+          : {
+              ...t,
+              indicator: ev.indicator ?? null,
             }
       ),
     }));

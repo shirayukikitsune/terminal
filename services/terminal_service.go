@@ -9,6 +9,7 @@ import (
 
 	"kitsune.com.br/terminal/internal/session"
 	"kitsune.com.br/terminal/internal/storage"
+	"kitsune.com.br/terminal/internal/tabplugin"
 )
 
 type wailsEmitter struct {
@@ -98,6 +99,15 @@ func (s *TerminalService) GetWorkspace() (session.WorkspaceState, error) {
 		return session.WorkspaceState{}, err
 	}
 	return mgr.GetWorkspace(), nil
+}
+
+// GetPtyStreamURL returns the authenticated loopback WebSocket URL for binary PTY I/O.
+func (s *TerminalService) GetPtyStreamURL() (string, error) {
+	mgr, err := s.getManager()
+	if err != nil {
+		return "", err
+	}
+	return mgr.PtyStreamURL(), nil
 }
 
 // CreateTab creates a new vertical tab with a persistent shell session.
@@ -224,4 +234,22 @@ func (s *TerminalService) CompletePath(tabID, partial string) ([]session.PathSug
 		return nil, err
 	}
 	return mgr.CompletePath(tabID, partial), nil
+}
+
+// ListPlugins returns all registered built-in and external tab indicator plugins.
+func (s *TerminalService) ListPlugins() ([]tabplugin.PluginInfo, error) {
+	mgr, err := s.getManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ListPlugins(), nil
+}
+
+// ReloadPlugins reloads external tab indicator plugins from the user plugins directory.
+func (s *TerminalService) ReloadPlugins() ([]tabplugin.PluginInfo, error) {
+	mgr, err := s.getManager()
+	if err != nil {
+		return nil, err
+	}
+	return mgr.ReloadPlugins()
 }

@@ -11,6 +11,39 @@ A macOS-first, block-based terminal GUI built with **Go + Wails v3** and **React
   - Actions: **Copy Command**, **Copy Output** (plain text, ANSI-stripped), **Re-run**, **Delete**, and **Stop (`Ctrl+C`)** while running
 - **Persistent Shell Sessions + Interactive / Fullscreen TUI Support**: Each tab runs a persistent `zsh` or `bash` login shell inside a Unix PTY with OSC 133 / OSC 7 shell integration hooks. Interactive prompts (`sudo`, `read`, `git add -p`) stream live inside `@xterm/xterm`, and fullscreen apps (`vim`, `htop`, `less`, `ssh`) automatically expand into fullscreen alternate-screen mode.
 - **Session Persistence**: Open vertical tabs, working directories, command blocks, and collapse states are saved to SQLite (`~/Library/Application Support/KitsuneTerminal/state.db`) and restored across restarts.
+- **Tab Indicator Plugins**: Program-aware vertical tab indicators with built-in plugins (starting with **OpenCode** — live working/idle/needs-input state, active subagent count, and cost/token usage) plus user-extensible script plugins in `~/.config/kitsune-terminal/plugins/<name>/plugin.json`.
+
+### Writing External Tab Plugins
+
+Place a directory containing `plugin.json` inside `~/.config/kitsune-terminal/plugins/<name>/`:
+
+```json
+{
+  "id": "my-tool",
+  "name": "My Tool",
+  "match": {
+    "programs": ["my-tool"]
+  },
+  "command": ["./poll.sh"],
+  "pollIntervalMs": 2000,
+  "timeoutMs": 1500
+}
+```
+
+Kitsune invokes `command` with the tab context JSON on `stdin` (and `KITSUNE_*` environment variables) and expects a `TabIndicator` JSON object on `stdout` (or empty/`null` to clear):
+
+```json
+{
+  "state": "working",
+  "summary": "Working",
+  "collapsedBadge": "2",
+  "badges": [
+    { "id": "status", "icon": "activity", "label": "Working", "tone": "accent" },
+    { "id": "jobs", "icon": "bot", "label": "2 jobs", "tone": "info" }
+  ],
+  "tooltip": "Detailed hover info"
+}
+```
 
 ## Development
 

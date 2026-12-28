@@ -24,6 +24,11 @@ export const TerminalBlockUpdated = "terminal:block-updated";
 export const TerminalPtyOutput = "terminal:pty-output";
 
 /**
+ * Name of the custom event "terminal:tab-indicator".
+ */
+export const TerminalTabIndicator = "terminal:tab-indicator";
+
+/**
  * Name of the custom event "terminal:tab-updated".
  */
 export const TerminalTabUpdated = "terminal:tab-updated";

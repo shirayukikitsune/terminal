@@ -21,6 +21,7 @@ func init() {
 	application.RegisterEvent[session.BlockCreatedEvent](session.EventBlockCreated)
 	application.RegisterEvent[session.BlockUpdatedEvent](session.EventBlockUpdated)
 	application.RegisterEvent[session.TabUpdatedEvent](session.EventTabUpdated)
+	application.RegisterEvent[session.TabIndicatorEvent](session.EventTabIndicator)
 }
 
 func main() {

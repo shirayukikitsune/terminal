@@ -18,6 +18,8 @@ import (
 
 	"kitsune.com.br/terminal/internal/pty"
 	"kitsune.com.br/terminal/internal/shell"
+	"kitsune.com.br/terminal/internal/tabplugin"
+	"kitsune.com.br/terminal/internal/tabplugin/opencode"
 	"kitsune.com.br/terminal/internal/vt"
 )
 
@@ -26,11 +28,14 @@ const (
 	EventBlockCreated = "terminal:block-created"
 	EventBlockUpdated = "terminal:block-updated"
 	EventTabUpdated   = "terminal:tab-updated"
+	EventTabIndicator = "terminal:tab-indicator"
 
-	maxBlockOutputBytes   = 512 * 1024 // 512 KB stored per block
-	maxPendingCapture     = 16 * 1024
-	outputFlushInterval   = 16 * time.Millisecond
-	outputFlushChunkBytes = 16 * 1024
+	maxBlockOutputBytes      = 512 * 1024 // 512 KB stored per block
+	maxPendingCapture        = 16 * 1024
+	ptyReadBufferBytes       = 32 * 1024
+	outputFlushInterval      = 2 * time.Millisecond
+	outputFlushChunkWS       = 64 * 1024
+	outputFlushChunkFallback = 2048 // Keeps JSON < Wails v3's 8192-byte inline limit even with \u001b expansion
 )
 
 // Emitter dispatches real-time events to the frontend (Wails v3 app.Event.Emit).
@@ -54,21 +59,25 @@ type Store interface {
 }
 
 type tabRuntime struct {
-	mu           sync.Mutex
-	tab          Tab
-	proc         pty.PTY
-	size         pty.Size
-	scanner      *vt.Scanner
-	activeBlock  *Block
-	pendingBuf   bytes.Buffer
-	outputBuf    bytes.Buffer
-	batchBuf     bytes.Buffer
-	batchBlockID string
-	nextSeq      int64
-	shellReady   bool
-	readyCh      chan struct{}
-	closed       bool
-	generation   uint64
+	mu                sync.Mutex
+	flushMu           sync.Mutex // Serializes flushBatch deliveries; lock order is always flushMu -> mu.
+	tab               Tab
+	proc              pty.PTY
+	size              pty.Size
+	scanner           *vt.Scanner
+	activeBlock       *Block
+	terminalTitle     string
+	pendingBuf        bytes.Buffer
+	outputBuf         bytes.Buffer
+	batchBuf          bytes.Buffer
+	batchBlockID      string
+	flushTimer        *time.Timer
+	fallbackUTF8Carry []byte // Guarded by flushMu; holds 1..3 trailing bytes of a split UTF-8 rune on fallback path.
+	nextSeq           int64
+	shellReady        bool
+	readyCh           chan struct{}
+	closed            bool
+	generation        uint64
 }
 
 // Manager coordinates all terminal tabs, PTY processes, block state machines, and persistence.
@@ -79,7 +88,10 @@ type Manager struct {
 	activeTabID string
 	store       Store
 	emitter     Emitter
+	stream      *ptyStreamServer
 	shellInt    *shell.Integration
+	plugins     *tabplugin.Coordinator
+	pluginsDir  string
 	defaultSize pty.Size
 	closed      bool
 }
@@ -97,14 +109,92 @@ func NewManager(store Store, emitter Emitter) (*Manager, error) {
 		store:       store,
 		emitter:     emitter,
 		shellInt:    shInt,
+		pluginsDir:  tabplugin.DefaultPluginsDir(),
 		defaultSize: pty.Size{Rows: 30, Cols: 100},
 	}
 
+	m.plugins = tabplugin.NewCoordinator(
+		[]tabplugin.Plugin{opencode.New()},
+		m.handlePluginIndicator,
+	)
+	if m.pluginsDir != "" {
+		_, _ = m.plugins.LoadExternalDir(m.pluginsDir)
+	}
+
+	if stream, err := newPtyStreamServer(m.WriteInputBytes, m.Resize); err == nil {
+		m.stream = stream
+	}
+
 	if err := m.hydrate(); err != nil {
+		if m.stream != nil {
+			m.stream.Close()
+		}
+		m.plugins.Close()
 		_ = shInt.Close()
 		return nil, err
 	}
 	return m, nil
+}
+
+// PtyStreamURL returns the authenticated loopback WebSocket URL for binary PTY I/O,
+// or an empty string if the stream server is unavailable.
+func (m *Manager) PtyStreamURL() string {
+	if m.stream == nil {
+		return ""
+	}
+	return m.stream.URL()
+}
+
+// RegisterPlugin registers a built-in tab indicator plugin (also useful for tests).
+func (m *Manager) RegisterPlugin(p tabplugin.Plugin) {
+	if m.plugins != nil {
+		m.plugins.RegisterBuiltin(p)
+	}
+}
+
+// ListPlugins returns metadata about all active built-in and external tab plugins.
+func (m *Manager) ListPlugins() []tabplugin.PluginInfo {
+	if m.plugins == nil {
+		return []tabplugin.PluginInfo{}
+	}
+	return m.plugins.ListPlugins()
+}
+
+// ReloadPlugins re-scans the external plugins directory and rebinds active tabs.
+func (m *Manager) ReloadPlugins() ([]tabplugin.PluginInfo, error) {
+	if m.plugins == nil {
+		return []tabplugin.PluginInfo{}, nil
+	}
+	return m.plugins.LoadExternalDir(m.pluginsDir)
+}
+
+func (m *Manager) handlePluginIndicator(tabID string, ind *tabplugin.TabIndicator) {
+	rt, err := m.getTab(tabID)
+	if err != nil {
+		return
+	}
+
+	rt.mu.Lock()
+	if rt.closed {
+		rt.mu.Unlock()
+		return
+	}
+	// Drop stale non-nil indicators if the command already finished.
+	if ind != nil && rt.activeBlock == nil {
+		rt.mu.Unlock()
+		return
+	}
+	if rt.tab.Indicator.EqualContent(ind) {
+		rt.mu.Unlock()
+		return
+	}
+	rt.tab.Indicator = ind.Clone()
+	rt.mu.Unlock()
+
+	m.emit(EventTabIndicator, TabIndicatorEvent{
+		TabID:     tabID,
+		Indicator: ind.Clone(),
+	})
 }
 
 // SetEmitter replaces the event emitter (useful when Wails app is initialized after services).
@@ -327,8 +417,16 @@ func (m *Manager) CloseTab(tabID string) (WorkspaceState, error) {
 	m.mu.Unlock()
 
 	// Shut down PTY cleanly outside manager lock.
+	if m.plugins != nil {
+		m.plugins.RemoveTab(tabID)
+	}
 	rt.mu.Lock()
 	rt.closed = true
+	if rt.flushTimer != nil {
+		rt.flushTimer.Stop()
+		rt.flushTimer = nil
+	}
+	rt.tab.Indicator = nil
 	proc := rt.proc
 	rt.proc = nil
 	rt.mu.Unlock()
@@ -421,25 +519,42 @@ func (m *Manager) RestartTab(tabID string) error {
 		return err
 	}
 
+	rt.flushMu.Lock()
+	rt.fallbackUTF8Carry = nil
 	rt.mu.Lock()
 	oldProc := rt.proc
 	rt.proc = nil
 	rt.activeBlock = nil
+	rt.terminalTitle = ""
 	rt.pendingBuf.Reset()
 	rt.outputBuf.Reset()
 	rt.batchBuf.Reset()
+	if rt.flushTimer != nil {
+		rt.flushTimer.Stop()
+		rt.flushTimer = nil
+	}
 	rt.scanner = vt.NewScanner()
 	rt.shellReady = false
 	rt.readyCh = make(chan struct{})
 	rt.tab.Status = TabStatusStarting
 	rt.tab.AltScreen = false
+	rt.tab.Program = ""
+	hadIndicator := rt.tab.Indicator != nil
+	rt.tab.Indicator = nil
 	ev := makeTabUpdatedEvent(rt.tab)
 	rt.mu.Unlock()
+	rt.flushMu.Unlock()
 
+	if m.plugins != nil {
+		m.plugins.ClearTab(tabID)
+	}
 	if oldProc != nil {
 		_ = oldProc.Close()
 	}
 
+	if hadIndicator {
+		m.emit(EventTabIndicator, TabIndicatorEvent{TabID: tabID, Indicator: nil})
+	}
 	m.emit(EventTabUpdated, ev)
 	return m.startShell(rt)
 }
@@ -506,6 +621,10 @@ func (m *Manager) RunCommand(tabID, command string) (Block, error) {
 	rt.batchBuf.Reset()
 	rt.batchBlockID = block.ID
 	rt.tab.Status = TabStatusRunning
+	rt.tab.Program = extractExecutableName(trimmed)
+	rt.terminalTitle = ""
+	hadIndicator := rt.tab.Indicator != nil
+	rt.tab.Indicator = nil
 
 	// Dynamically update the tab name from the running app unless the user set a custom title.
 	var updatedDynamicTitle string
@@ -519,6 +638,7 @@ func (m *Manager) RunCommand(tabID, command string) (Block, error) {
 	proc := rt.proc
 	tabEv := makeTabUpdatedEvent(rt.tab)
 	blockCopy := cloneBlock(block)
+	pluginCtx := makePluginContextLocked(rt)
 	rt.mu.Unlock()
 
 	if m.store != nil {
@@ -527,8 +647,14 @@ func (m *Manager) RunCommand(tabID, command string) (Block, error) {
 			_ = m.store.UpdateTabTitle(tabID, updatedDynamicTitle, false)
 		}
 	}
+	if hadIndicator {
+		m.emit(EventTabIndicator, TabIndicatorEvent{TabID: tabID, Indicator: nil})
+	}
 	m.emit(EventBlockCreated, BlockCreatedEvent{TabID: tabID, Block: blockCopy})
 	m.emit(EventTabUpdated, tabEv)
+	if m.plugins != nil {
+		m.plugins.UpdateTab(pluginCtx)
+	}
 
 	var payload string
 	if strings.Contains(trimmed, "\n") {
@@ -547,6 +673,14 @@ func (m *Manager) RunCommand(tabID, command string) (Block, error) {
 
 // WriteInput sends raw keystrokes (e.g. interactive prompts, vim, htop, Ctrl+C) directly to the PTY.
 func (m *Manager) WriteInput(tabID, data string) error {
+	return m.WriteInputBytes(tabID, []byte(data))
+}
+
+// WriteInputBytes writes raw input bytes directly to the tab's PTY.
+func (m *Manager) WriteInputBytes(tabID string, data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
 	rt, err := m.getTab(tabID)
 	if err != nil {
 		return err
@@ -557,7 +691,7 @@ func (m *Manager) WriteInput(tabID, data string) error {
 	if proc == nil {
 		return fmt.Errorf("shell is not running")
 	}
-	_, err = proc.Write([]byte(data))
+	_, err = proc.Write(data)
 	return err
 }
 
@@ -800,12 +934,24 @@ func (m *Manager) Close() {
 	for _, rt := range runtimes {
 		rt.mu.Lock()
 		rt.closed = true
+		if rt.flushTimer != nil {
+			rt.flushTimer.Stop()
+			rt.flushTimer = nil
+		}
 		proc := rt.proc
 		rt.proc = nil
 		rt.mu.Unlock()
 		if proc != nil {
 			_ = proc.Close()
 		}
+	}
+
+	if m.stream != nil {
+		m.stream.Close()
+	}
+
+	if m.plugins != nil {
+		m.plugins.Close()
 	}
 
 	if m.shellInt != nil {
@@ -852,21 +998,7 @@ func (m *Manager) startShell(rt *tabRuntime) error {
 }
 
 func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
-	stopFlush := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(outputFlushInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				m.flushBatch(rt)
-			case <-stopFlush:
-				return
-			}
-		}
-	}()
-
-	buf := make([]byte, 8192)
+	buf := make([]byte, ptyReadBufferBytes)
 	for {
 		n, err := proc.Read(buf)
 		if n > 0 {
@@ -880,8 +1012,7 @@ func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
 		}
 	}
 
-	close(stopFlush)
-	m.flushBatch(rt)
+	m.flushBatchFinal(rt)
 
 	exitErr := proc.Wait()
 	exitCode := 0
@@ -898,6 +1029,10 @@ func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
 	rt.proc = nil
 	rt.tab.Status = TabStatusExited
 	rt.tab.AltScreen = false
+	rt.tab.Program = ""
+	rt.terminalTitle = ""
+	hadIndicator := rt.tab.Indicator != nil
+	rt.tab.Indicator = nil
 
 	var finishedBlock *Block
 	if rt.activeBlock != nil {
@@ -917,11 +1052,17 @@ func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
 	tabID := rt.tab.ID
 	rt.mu.Unlock()
 
+	if m.plugins != nil {
+		m.plugins.ClearTab(tabID)
+	}
 	if finishedBlock != nil {
 		if m.store != nil {
 			_ = m.store.UpsertBlock(*finishedBlock)
 		}
 		m.emit(EventBlockUpdated, BlockUpdatedEvent{TabID: tabID, Block: *finishedBlock})
+	}
+	if hadIndicator {
+		m.emit(EventTabIndicator, TabIndicatorEvent{TabID: tabID, Indicator: nil})
 	}
 	m.emit(EventTabUpdated, tabEv)
 }
@@ -945,6 +1086,8 @@ func (m *Manager) handleChunk(rt *tabRuntime, chunk []byte) {
 			m.handleCWD(rt, ev.CWD)
 		case vt.EventAltScreen:
 			m.handleAltScreen(rt, ev.AltScreen)
+		case vt.EventTitle:
+			m.handleTitle(rt, ev.Title)
 		}
 	}
 }
@@ -993,8 +1136,20 @@ func (m *Manager) handleOutput(rt *tabRuntime, data []byte) {
 
 	rt.batchBuf.Write(data)
 	rt.batchBlockID = rt.activeBlock.ID
-	if rt.batchBuf.Len() >= outputFlushChunkBytes {
+	chunkLimit := outputFlushChunkFallback
+	if m.stream != nil && m.stream.HasClients() {
+		chunkLimit = outputFlushChunkWS
+	}
+	if rt.batchBuf.Len() >= chunkLimit {
+		if rt.flushTimer != nil {
+			rt.flushTimer.Stop()
+			rt.flushTimer = nil
+		}
 		immediateFlush = true
+	} else if rt.flushTimer == nil && !rt.closed {
+		rt.flushTimer = time.AfterFunc(outputFlushInterval, func() {
+			m.flushBatch(rt)
+		})
 	}
 	rt.mu.Unlock()
 
@@ -1004,24 +1159,108 @@ func (m *Manager) handleOutput(rt *tabRuntime, data []byte) {
 }
 
 func (m *Manager) flushBatch(rt *tabRuntime) {
+	m.flushBatchMode(rt, false)
+}
+
+func (m *Manager) flushBatchFinal(rt *tabRuntime) {
+	m.flushBatchMode(rt, true)
+}
+
+func (m *Manager) flushBatchMode(rt *tabRuntime, final bool) {
+	rt.flushMu.Lock()
+	defer rt.flushMu.Unlock()
+
 	rt.mu.Lock()
-	if rt.batchBuf.Len() == 0 {
+	if rt.flushTimer != nil {
+		rt.flushTimer.Stop()
+		rt.flushTimer = nil
+	}
+	if rt.batchBuf.Len() == 0 && (!final || len(rt.fallbackUTF8Carry) == 0) {
 		rt.mu.Unlock()
 		return
 	}
-	data := rt.batchBuf.String()
+	raw := append([]byte(nil), rt.batchBuf.Bytes()...)
 	blockID := rt.batchBlockID
 	tabID := rt.tab.ID
 	rt.batchBuf.Reset()
 	rt.mu.Unlock()
 
-	m.emit(EventPtyOutput, PtyOutputEvent{
-		TabID:   tabID,
-		BlockID: blockID,
-		Data:    sanitizeUTF8(data),
-	})
+	if len(rt.fallbackUTF8Carry) > 0 {
+		combined := make([]byte, len(rt.fallbackUTF8Carry)+len(raw))
+		copy(combined, rt.fallbackUTF8Carry)
+		copy(combined[len(rt.fallbackUTF8Carry):], raw)
+		raw = combined
+		rt.fallbackUTF8Carry = nil
+	}
+
+	if len(raw) == 0 {
+		return
+	}
+
+	if m.stream != nil && m.stream.BroadcastOutput(tabID, blockID, raw) {
+		return
+	}
+
+	// Fallback to Wails Events when no WebSocket client is connected.
+	// Hold back any incomplete trailing UTF-8 sequence (unless final flush) and
+	// chunk below 2 KB raw so JSON (\x1b -> \u001b) stays safely under Wails v3's
+	// 8192-byte inline event threshold.
+	if !final {
+		var carry []byte
+		raw, carry = splitTrailingIncompleteUTF8(raw)
+		if len(carry) > 0 {
+			rt.fallbackUTF8Carry = append([]byte(nil), carry...)
+		}
+	}
+
+	for len(raw) > 0 {
+		end := len(raw)
+		if end > outputFlushChunkFallback {
+			end = utf8ChunkBoundary(raw, outputFlushChunkFallback)
+		}
+		m.emit(EventPtyOutput, PtyOutputEvent{
+			TabID:   tabID,
+			BlockID: blockID,
+			Data:    sanitizeUTF8(string(raw[:end])),
+		})
+		raw = raw[end:]
+	}
 }
 
+func splitTrailingIncompleteUTF8(b []byte) (complete, carry []byte) {
+	if len(b) == 0 {
+		return b, nil
+	}
+	start := len(b) - 1
+	limit := len(b) - utf8.UTFMax
+	if limit < 0 {
+		limit = 0
+	}
+	for start > limit && !utf8.RuneStart(b[start]) {
+		start--
+	}
+	tail := b[start:]
+	if utf8.RuneStart(tail[0]) && !utf8.FullRune(tail) {
+		return b[:start], tail
+	}
+	return b, nil
+}
+
+// utf8ChunkBoundary returns the largest split point <= limit that does not cut
+// inside a multi-byte UTF-8 sequence.
+func utf8ChunkBoundary(b []byte, limit int) int {
+	if limit >= len(b) {
+		return len(b)
+	}
+	i := limit
+	for i > 0 && i > limit-utf8.UTFMax && !utf8.RuneStart(b[i]) {
+		i--
+	}
+	if i == 0 {
+		return limit
+	}
+	return i
+}
 func (m *Manager) handlePromptStart(rt *tabRuntime) {
 	rt.mu.Lock()
 	firstReady := !rt.shellReady
@@ -1053,14 +1292,18 @@ func (m *Manager) handleCommandExecuted(rt *tabRuntime) {
 	rt.tab.Status = TabStatusRunning
 	blockCopy := cloneBlock(*rt.activeBlock)
 	tabID := rt.tab.ID
+	pluginCtx := makePluginContextLocked(rt)
 	rt.mu.Unlock()
 
 	m.emit(EventBlockUpdated, BlockUpdatedEvent{TabID: tabID, Block: blockCopy})
+	if m.plugins != nil {
+		m.plugins.UpdateTab(pluginCtx)
+	}
 }
 
 func (m *Manager) handleCommandFinished(rt *tabRuntime, exitCode int) {
 	// Flush any remaining live output before marking block finished.
-	m.flushBatch(rt)
+	m.flushBatchFinal(rt)
 
 	rt.mu.Lock()
 	if rt.activeBlock == nil {
@@ -1089,18 +1332,28 @@ func (m *Manager) handleCommandFinished(rt *tabRuntime, exitCode int) {
 
 	blockCopy := cloneBlock(*rt.activeBlock)
 	rt.activeBlock = nil
+	rt.terminalTitle = ""
 	rt.pendingBuf.Reset()
 	rt.outputBuf.Reset()
 
 	rt.tab.Status = TabStatusIdle
 	rt.tab.AltScreen = false
+	rt.tab.Program = ""
 	rt.tab.LastExitCode = &code
+	hadIndicator := rt.tab.Indicator != nil
+	rt.tab.Indicator = nil
 	tabEv := makeTabUpdatedEvent(rt.tab)
 	tabID := rt.tab.ID
 	rt.mu.Unlock()
 
+	if m.plugins != nil {
+		m.plugins.ClearTab(tabID)
+	}
 	if m.store != nil {
 		_ = m.store.UpsertBlock(blockCopy)
+	}
+	if hadIndicator {
+		m.emit(EventTabIndicator, TabIndicatorEvent{TabID: tabID, Indicator: nil})
 	}
 	m.emit(EventBlockUpdated, BlockUpdatedEvent{TabID: tabID, Block: blockCopy})
 	m.emit(EventTabUpdated, tabEv)
@@ -1118,12 +1371,20 @@ func (m *Manager) handleCWD(rt *tabRuntime, cwd string) {
 	rt.tab.CWD = cwd
 	tabID := rt.tab.ID
 	tabEv := makeTabUpdatedEvent(rt.tab)
+	hasActive := rt.activeBlock != nil
+	var pluginCtx tabplugin.TabContext
+	if hasActive {
+		pluginCtx = makePluginContextLocked(rt)
+	}
 	rt.mu.Unlock()
 
 	if m.store != nil {
 		_ = m.store.UpdateTabCWD(tabID, cwd)
 	}
 	m.emit(EventTabUpdated, tabEv)
+	if hasActive && m.plugins != nil {
+		m.plugins.UpdateTab(pluginCtx)
+	}
 }
 
 func (m *Manager) handleAltScreen(rt *tabRuntime, active bool) {
@@ -1139,9 +1400,55 @@ func (m *Manager) handleAltScreen(rt *tabRuntime, active bool) {
 		rt.activeBlock.WasAltScr = true
 	}
 	tabEv := makeTabUpdatedEvent(rt.tab)
+	hasActive := rt.activeBlock != nil
+	var pluginCtx tabplugin.TabContext
+	if hasActive {
+		pluginCtx = makePluginContextLocked(rt)
+	}
 	rt.mu.Unlock()
 
 	m.emit(EventTabUpdated, tabEv)
+	if hasActive && m.plugins != nil {
+		m.plugins.UpdateTab(pluginCtx)
+	}
+}
+
+func (m *Manager) handleTitle(rt *tabRuntime, title string) {
+	rt.mu.Lock()
+	if rt.terminalTitle == title {
+		rt.mu.Unlock()
+		return
+	}
+	rt.terminalTitle = title
+	hasActive := rt.activeBlock != nil
+	var pluginCtx tabplugin.TabContext
+	if hasActive {
+		pluginCtx = makePluginContextLocked(rt)
+	}
+	rt.mu.Unlock()
+
+	if hasActive && m.plugins != nil {
+		m.plugins.UpdateTab(pluginCtx)
+	}
+}
+
+func makePluginContextLocked(rt *tabRuntime) tabplugin.TabContext {
+	ctx := tabplugin.TabContext{
+		TabID:         rt.tab.ID,
+		Program:       rt.tab.Program,
+		CWD:           rt.tab.CWD,
+		TerminalTitle: rt.terminalTitle,
+		AltScreen:     rt.tab.AltScreen,
+	}
+	if rt.activeBlock != nil {
+		ctx.Command = rt.activeBlock.Command
+		ctx.StartedAt = rt.activeBlock.StartedAt
+	}
+	if rt.proc != nil {
+		ctx.ShellPID = rt.proc.PID()
+		ctx.ForegroundPGID = rt.proc.ForegroundPGID()
+	}
+	return ctx
 }
 
 func makeTabUpdatedEvent(t Tab) TabUpdatedEvent {
@@ -1158,6 +1465,7 @@ func makeTabUpdatedEvent(t Tab) TabUpdatedEvent {
 		Status:       t.Status,
 		AltScreen:    t.AltScreen,
 		LastExitCode: codeCopy,
+		Program:      t.Program,
 	}
 }
 
@@ -1167,6 +1475,7 @@ func cloneTab(t Tab) Tab {
 		v := *t.LastExitCode
 		cp.LastExitCode = &v
 	}
+	cp.Indicator = t.Indicator.Clone()
 	cp.Blocks = make([]Block, len(t.Blocks))
 	for i := range t.Blocks {
 		cp.Blocks[i] = cloneBlock(t.Blocks[i])
@@ -1232,8 +1541,43 @@ var (
 	}
 )
 
+// extractExecutableName derives the normalized base executable name (without subcommands)
+// from a shell command, used for matching tab indicator plugins.
+func extractExecutableName(command string) string {
+	fields, idx := firstCommandFields(command)
+	if idx < 0 || idx >= len(fields) {
+		return ""
+	}
+	return cleanCommandToken(fields[idx])
+}
+
 // extractAppName derives a concise display name for a tab from a shell command.
 func extractAppName(command string) string {
+	fields, idx := firstCommandFields(command)
+	if idx < 0 || idx >= len(fields) {
+		return ""
+	}
+
+	app := cleanCommandToken(fields[idx])
+	if app == "" {
+		return ""
+	}
+
+	if _, wantsSub := subcommandTools[app]; wantsSub && idx+1 < len(fields) {
+		next := fields[idx+1]
+		if !isShellOperator(next) && !strings.HasPrefix(next, "-") {
+			sub := strings.Trim(next, `"'`)
+			sub = strings.TrimRight(sub, ";|&")
+			if sub != "" {
+				return app + " " + sub
+			}
+		}
+	}
+
+	return app
+}
+
+func firstCommandFields(command string) ([]string, int) {
 	var firstLine string
 	for _, line := range strings.Split(command, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -1244,7 +1588,7 @@ func extractAppName(command string) string {
 		break
 	}
 	if firstLine == "" {
-		return ""
+		return nil, -1
 	}
 
 	fields := strings.Fields(firstLine)
@@ -1271,26 +1615,9 @@ func extractAppName(command string) string {
 	}
 
 	if idx >= len(fields) || isShellOperator(fields[idx]) {
-		return ""
+		return nil, -1
 	}
-
-	app := cleanCommandToken(fields[idx])
-	if app == "" {
-		return ""
-	}
-
-	if _, wantsSub := subcommandTools[app]; wantsSub && idx+1 < len(fields) {
-		next := fields[idx+1]
-		if !isShellOperator(next) && !strings.HasPrefix(next, "-") {
-			sub := strings.Trim(next, `"'`)
-			sub = strings.TrimRight(sub, ";|&")
-			if sub != "" {
-				return app + " " + sub
-			}
-		}
-	}
-
-	return app
+	return fields, idx
 }
 
 func cleanCommandToken(tok string) string {

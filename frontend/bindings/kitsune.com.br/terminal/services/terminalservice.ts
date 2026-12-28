@@ -13,6 +13,9 @@ import { Call as $Call, CancellablePromise as $CancellablePromise } from "@wails
 // eslint-disable-next-line @typescript-eslint/ban-ts-comment
 // @ts-ignore: Unused imports
 import * as session$0 from "../internal/session/models.js";
+// eslint-disable-next-line @typescript-eslint/ban-ts-comment
+// @ts-ignore: Unused imports
+import * as tabplugin$0 from "../internal/tabplugin/models.js";
 
 /**
  * ClearTabBlocks clears all finished blocks in a tab.
@@ -50,10 +53,31 @@ export function DeleteBlock(tabID: string, blockID: string): $CancellablePromise
 }
 
 /**
+ * GetPtyStreamURL returns the authenticated loopback WebSocket URL for binary PTY I/O.
+ */
+export function GetPtyStreamURL(): $CancellablePromise<string> {
+    return $Call.ByID(1873496660);
+}
+
+/**
  * GetWorkspace returns all open vertical tabs, their blocks, and the active tab ID.
  */
 export function GetWorkspace(): $CancellablePromise<session$0.WorkspaceState> {
     return $Call.ByID(12141817);
+}
+
+/**
+ * ListPlugins returns all registered built-in and external tab indicator plugins.
+ */
+export function ListPlugins(): $CancellablePromise<tabplugin$0.PluginInfo[] | null> {
+    return $Call.ByID(996893672);
+}
+
+/**
+ * ReloadPlugins reloads external tab indicator plugins from the user plugins directory.
+ */
+export function ReloadPlugins(): $CancellablePromise<tabplugin$0.PluginInfo[] | null> {
+    return $Call.ByID(1771727467);
 }
 
 /**

@@ -1,6 +1,7 @@
 package session_test
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,7 @@ import (
 
 	"kitsune.com.br/terminal/internal/session"
 	"kitsune.com.br/terminal/internal/storage"
+	"kitsune.com.br/terminal/internal/tabplugin"
 )
 
 type testEmitter struct {
@@ -292,5 +294,91 @@ func TestManagerDynamicAndCustomTabTitles(t *testing.T) {
 	ws3 := mgr2.GetWorkspace()
 	if ws3.Tabs[0].Title != "pwd" || ws3.Tabs[0].CustomTitle {
 		t.Fatalf("expected restored dynamic title 'pwd' (custom=false), got %q (custom=%v)", ws3.Tabs[0].Title, ws3.Tabs[0].CustomTitle)
+	}
+}
+
+type testSleepPlugin struct{}
+
+func (testSleepPlugin) ID() string { return "test-sleep" }
+func (testSleepPlugin) Info() tabplugin.PluginInfo {
+	return tabplugin.PluginInfo{
+		ID:       "test-sleep",
+		Name:     "Test Sleep",
+		Source:   "builtin",
+		Enabled:  true,
+		Programs: []string{"sh"},
+	}
+}
+func (testSleepPlugin) Match(tab tabplugin.TabContext) bool {
+	return tab.Program == "sh" && strings.Contains(tab.Command, "kitsune_plugin_test")
+}
+func (testSleepPlugin) PollInterval() time.Duration { return 250 * time.Millisecond }
+func (testSleepPlugin) Poll(_ context.Context, tab tabplugin.TabContext) (*tabplugin.TabIndicator, error) {
+	label := "Running"
+	if tab.TerminalTitle != "" {
+		label = tab.TerminalTitle
+	}
+	return &tabplugin.TabIndicator{
+		PluginID: "test-sleep",
+		State:    tabplugin.IndicatorStateWorking,
+		Summary:  label,
+		Badges: []tabplugin.IndicatorBadge{
+			{ID: "status", Icon: "activity", Label: label, Tone: tabplugin.BadgeToneAccent},
+		},
+	}, nil
+}
+
+func TestManagerTabIndicatorLifecycle(t *testing.T) {
+	emitter := newTestEmitter()
+	mgr, err := session.NewManager(nil, emitter)
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	defer mgr.Close()
+
+	mgr.RegisterPlugin(testSleepPlugin{})
+
+	tabID := mgr.GetWorkspace().ActiveTabID
+
+	// Run a short command that emits an OSC 2 title, sleeps briefly, and exits.
+	b, err := mgr.RunCommand(tabID, `sh -c 'printf "\033]2;kitsune_plugin_test\007"; sleep 0.6'`)
+	if err != nil {
+		t.Fatalf("run command: %v", err)
+	}
+
+	// Wait for plugin indicator event carrying the OSC 2 terminal title.
+	deadline := time.After(5 * time.Second)
+	sawTitleIndicator := false
+	for !sawTitleIndicator {
+		emitter.mu.Lock()
+		for _, ev := range emitter.events {
+			if ev.name == session.EventTabIndicator {
+				ie := ev.data.(session.TabIndicatorEvent)
+				if ie.TabID == tabID && ie.Indicator != nil && ie.Indicator.Summary == "kitsune_plugin_test" {
+					sawTitleIndicator = true
+					break
+				}
+			}
+		}
+		emitter.mu.Unlock()
+		if sawTitleIndicator {
+			break
+		}
+		select {
+		case <-emitter.notify:
+		case <-deadline:
+			t.Fatal("timed out waiting for tab indicator with OSC 2 title")
+		}
+	}
+
+	// Wait for command to finish and verify indicator is cleared.
+	emitter.waitForFinishedBlock(t, b.ID, 6*time.Second)
+
+	ws := mgr.GetWorkspace()
+	if ws.Tabs[0].Indicator != nil {
+		t.Fatalf("expected indicator cleared after command finish, got %+v", ws.Tabs[0].Indicator)
+	}
+	if ws.Tabs[0].Program != "" {
+		t.Fatalf("expected program cleared after command finish, got %q", ws.Tabs[0].Program)
 	}
 }

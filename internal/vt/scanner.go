@@ -17,6 +17,7 @@ const (
 	EventCommandFinished
 	EventCWD
 	EventAltScreen
+	EventTitle
 )
 
 // Event represents either a slice of visible terminal output or a parsed control marker.
@@ -26,6 +27,7 @@ type Event struct {
 	ExitCode  int
 	CWD       string
 	AltScreen bool
+	Title     string
 }
 
 type scanState int
@@ -194,6 +196,10 @@ func (s *Scanner) handleOSC(payload []byte, terminatedWithST bool, out *[]byte, 
 			*events = append(*events, Event{Kind: EventCWD, CWD: cwd})
 			return
 		}
+	case "0", "2":
+		// Emit terminal window title event while preserving the raw OSC bytes for xterm.js.
+		flushOutput()
+		*events = append(*events, Event{Kind: EventTitle, Title: rest})
 	}
 
 	// Preserve non-stripped OSC sequences (e.g., OSC 0/2 title, OSC 8 hyperlinks, OSC 52).

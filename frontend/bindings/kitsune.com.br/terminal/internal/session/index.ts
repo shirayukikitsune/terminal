@@ -13,6 +13,7 @@ export type {
     PathSuggestion,
     PtyOutputEvent,
     Tab,
+    TabIndicatorEvent,
     TabUpdatedEvent,
     WorkspaceState
 } from "./models.js";

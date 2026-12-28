@@ -19,20 +19,15 @@ export function VerticalTabBar() {
         collapsed ? "w-[56px]" : "w-[232px]"
       }`}
     >
-      {/* Sidebar Header: Brand + Collapse toggle */}
+      {/* Sidebar Header: Sessions label + Collapse toggle */}
       <div
         className={`h-10 shrink-0 px-2.5 border-b border-white/[0.06] flex items-center ${
           collapsed ? "justify-center" : "justify-between"
         }`}
       >
         {!collapsed && (
-          <div className="flex items-center gap-2 px-1 min-w-0">
-            <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#ff7847] via-[#ff5722] to-[#d84315] flex items-center justify-center shadow-sm shadow-orange-500/25 shrink-0">
-              <KitsuneLogo className="w-3.5 h-4 text-white" />
-            </div>
-            <span className="text-[13px] font-semibold tracking-tight text-slate-100 truncate">
-              Kitsune
-            </span>
+          <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500 truncate select-none">
+            Sessions ({tabs.length})
           </div>
         )}
         <button
@@ -50,28 +45,24 @@ export function VerticalTabBar() {
       </div>
 
       {/* New Tab Button */}
-      <div
-        className={`px-2.5 py-2.5 flex items-center ${
-          collapsed ? "justify-center" : "justify-between"
-        }`}
-      >
-        {!collapsed && (
-          <div className="px-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
-            Sessions ({tabs.length})
-          </div>
-        )}
+      <div className="px-2.5 py-2.5 flex items-center justify-center shrink-0">
         <button
           type="button"
           onClick={() => void createTab()}
           title="New vertical tab (⌘T)"
-          className={`flex items-center justify-center gap-1 rounded-md text-xs font-medium transition-colors ${
+          className={`flex items-center rounded-md text-xs font-medium transition-colors ${
             collapsed
-              ? "w-9 h-9 bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200"
-              : "px-2 py-1 bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200 border border-white/[0.06]"
+              ? "w-9 h-9 justify-center bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200"
+              : "w-full h-9 px-2.5 justify-between bg-white/[0.05] hover:bg-orange-500/20 text-slate-300 hover:text-orange-200 border border-white/[0.06]"
           }`}
         >
-          <Plus className="w-3.5 h-3.5" />
-          {!collapsed && <span>New</span>}
+          <span className="flex items-center gap-1.5">
+            <Plus className="w-3.5 h-3.5" />
+            {!collapsed && <span>New Tab</span>}
+          </span>
+          {!collapsed && (
+            <span className="text-[10px] font-mono text-slate-500">⌘T</span>
+          )}
         </button>
       </div>
 
@@ -84,20 +75,37 @@ export function VerticalTabBar() {
             index={idx}
             isActive={tab.id === activeTabId}
             collapsed={collapsed}
-            onSelect={() => void setActiveTab(tab.id)}
-            onClose={() => void closeTab(tab.id)}
-            onRename={(title) => void renameTab(tab.id, title)}
+            onSelect={setActiveTab}
+            onClose={closeTab}
+            onRename={renameTab}
           />
         ))}
       </div>
 
-      {/* Footer shortcut hint */}
+      {/* Shortcut hints (expanded only) */}
       {!collapsed && (
-        <div className="px-3 py-2 border-t border-white/[0.05] text-[10px] text-slate-500 flex items-center justify-between select-none">
+        <div className="px-3.5 pb-2 text-[10px] text-slate-500 flex items-center justify-between select-none shrink-0">
           <span>⌘T New tab</span>
           <span>⌘K Clear</span>
         </div>
       )}
+
+      {/* Footer: Brand logo */}
+      <div
+        title="Kitsune Terminal"
+        className={`h-10 shrink-0 border-t border-white/[0.06] flex items-center select-none ${
+          collapsed ? "justify-center" : "px-3.5 gap-2"
+        }`}
+      >
+        <div className="w-6 h-6 rounded-lg bg-gradient-to-br from-[#ff7847] via-[#ff5722] to-[#d84315] flex items-center justify-center shadow-sm shadow-orange-500/25 shrink-0">
+          <KitsuneLogo className="w-3.5 h-4 text-white" />
+        </div>
+        {!collapsed && (
+          <span className="text-[13px] font-semibold tracking-tight text-slate-100 truncate">
+            Kitsune Terminal
+          </span>
+        )}
+      </div>
     </aside>
   );
 }

@@ -1,5 +1,7 @@
 package session
 
+import "kitsune.com.br/terminal/internal/tabplugin"
+
 // BlockStatus represents the lifecycle state of a command block.
 type BlockStatus string
 
@@ -39,18 +41,20 @@ type Block struct {
 
 // Tab represents a vertical terminal tab backed by a persistent shell session.
 type Tab struct {
-	ID           string    `json:"id"`
-	Title        string    `json:"title"`
-	CustomTitle  bool      `json:"customTitle"`
-	Position     int       `json:"position"`
-	CWD          string    `json:"cwd"`
-	Shell        string    `json:"shell"`
-	IsActive     bool      `json:"isActive"`
-	Status       TabStatus `json:"status"`
-	AltScreen    bool      `json:"altScreen"`
-	LastExitCode *int      `json:"lastExitCode"`
-	CreatedAt    int64     `json:"createdAt"`
-	Blocks       []Block   `json:"blocks"`
+	ID           string                  `json:"id"`
+	Title        string                  `json:"title"`
+	CustomTitle  bool                    `json:"customTitle"`
+	Position     int                     `json:"position"`
+	CWD          string                  `json:"cwd"`
+	Shell        string                  `json:"shell"`
+	IsActive     bool                    `json:"isActive"`
+	Status       TabStatus               `json:"status"`
+	AltScreen    bool                    `json:"altScreen"`
+	LastExitCode *int                    `json:"lastExitCode"`
+	Program      string                  `json:"program,omitempty"`
+	Indicator    *tabplugin.TabIndicator `json:"indicator,omitempty"`
+	CreatedAt    int64                   `json:"createdAt"`
+	Blocks       []Block                 `json:"blocks"`
 }
 
 // WorkspaceState is returned to the frontend on initial hydration.
@@ -89,6 +93,13 @@ type TabUpdatedEvent struct {
 	Status       TabStatus `json:"status"`
 	AltScreen    bool      `json:"altScreen"`
 	LastExitCode *int      `json:"lastExitCode"`
+	Program      string    `json:"program,omitempty"`
+}
+
+// TabIndicatorEvent is emitted when a tab plugin publishes or clears custom indicator data.
+type TabIndicatorEvent struct {
+	TabID     string                  `json:"tabId"`
+	Indicator *tabplugin.TabIndicator `json:"indicator"`
 }
 
 // PathSuggestion represents a filesystem completion candidate for the command input bar.
