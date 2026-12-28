@@ -54,7 +54,9 @@ working directory (active first, otherwise newest). Sessions are *claimed*
 per tab, so two tabs running OpenCode in the same directory bind different
 sessions instead of mirroring the newest one, and a tab with no free session
 to claim (e.g. a fresh instance on the landing screen) shows a neutral
-"Ready" indicator rather than another tab's session. Two tabs can still
+"Ready" indicator rather than another tab's session. Claims are released as
+soon as a tab stops running OpenCode, when its session vanishes, or
+immediately on the service's `session.deleted` event. Two tabs can still
 legitimately share one session — when launched with the same `--session` id
 or when their terminal titles match the same session. See `resolveSession`
 in `internal/tabplugin/opencode/plugin.go` for the full ladder.

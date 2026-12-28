@@ -309,6 +309,7 @@ func (p *Plugin) streamEvents(ctx context.Context, cfg *serviceConfig, triggerRe
 		"session.retry.scheduled",
 		"session.created",
 		"session.renamed",
+		"session.deleted",
 		"session.usage.updated",
 		"permission.asked",
 		"permission.replied",
@@ -377,6 +378,17 @@ func (p *Plugin) observeSSEPayload(payload string) {
 		props = envelope.Payload.Properties
 	}
 
+	// session.created / session.renamed need no claim handling here: the
+	// triggerRefresh call below makes every matched tab poll immediately, and
+	// the resolveSession ladder sorts new sessions out (claims partition
+	// them across tabs; generated titles re-point bindings via switchClaim
+	// within seconds). Pre-claiming on creation was considered and rejected:
+	// nothing in the event identifies which TUI created the session, so
+	// attribution would be a guess that mis-binds in exactly the
+	// simultaneous-creation cases it was meant to fix — for a root session
+	// created while another tab in the directory is still on the landing
+	// screen, the event cannot say whose it is, and the ladder's
+	// active/newest fallback plus title self-correction already covers it.
 	switch evType {
 	case "session.retry.scheduled":
 		var info struct {
@@ -401,6 +413,16 @@ func (p *Plugin) observeSSEPayload(payload string) {
 		}
 		if json.Unmarshal(props, &info) == nil && info.SessionID != "" {
 			p.setRetrying(info.SessionID, false)
+		}
+	case "session.deleted":
+		var info struct {
+			SessionID string `json:"sessionID"`
+		}
+		if json.Unmarshal(props, &info) == nil && info.SessionID != "" {
+			// Release the claim immediately instead of waiting for the
+			// owner's next poll to notice the session vanished from the
+			// directory listing.
+			p.releaseSessionClaim(info.SessionID)
 		}
 	}
 }
@@ -517,8 +539,9 @@ func (p *Plugin) fetchActiveSessions(ctx context.Context, cfg *serviceConfig) (m
 //     its session was deleted) — resolve to nil so the tab shows "Ready"
 //     instead of another tab's session.
 //
-// Claims are released when the tab unbinds (OnTabUnbind) or when its session
-// disappears from the directory listing, so abandoned sessions do not stay
+// Claims are released when the tab unbinds (OnTabUnbind), when its session
+// disappears from the directory listing, and immediately when the service
+// emits a session.deleted SSE event, so abandoned sessions do not stay
 // reserved forever.
 func (p *Plugin) resolveSession(
 	ctx context.Context,
@@ -643,6 +666,15 @@ func (p *Plugin) releaseTabClaims(tabID string) {
 			delete(p.claims, sid)
 		}
 	}
+	p.mu.Unlock()
+}
+
+// releaseSessionClaim drops the claim on a deleted session the moment its
+// session.deleted SSE event arrives, instead of waiting for the owner tab's
+// next poll to reconcile the directory listing.
+func (p *Plugin) releaseSessionClaim(sessionID string) {
+	p.mu.Lock()
+	delete(p.claims, sessionID)
 	p.mu.Unlock()
 }
 

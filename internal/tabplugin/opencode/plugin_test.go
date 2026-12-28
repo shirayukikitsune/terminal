@@ -507,6 +507,71 @@ func TestOpenCodePluginTitleMatchSharesClaimedSession(t *testing.T) {
 	}
 }
 
+// A session.deleted SSE event must release the tab's claim immediately, so
+// the session stops blocking other tabs in the same directory right away —
+// even if the directory listing has not caught up with the deletion yet.
+func TestOpenCodePluginSSESessionDeletedReleasesClaim(t *testing.T) {
+	st := &mockOpenCodeState{
+		active: map[string]string{},
+		sessions: []map[string]any{
+			{"id": "ses_d", "title": "Doomed", "location": map[string]any{"directory": "/work/d"}},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "pw", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	// tab-a claims ses_d.
+	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/d",
+	})
+	if err != nil || !strings.Contains(indA.Tooltip, "Doomed") {
+		t.Fatalf("expected tab-a to bind ses_d, got (%+v, %v)", indA, err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	triggered := make(chan struct{}, 4)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		_ = plug.StartWatch(ctx, func() {
+			select {
+			case triggered <- struct{}{}:
+			default:
+			}
+		})
+	}()
+
+	// The server deletes the session. The mock's directory listing
+	// deliberately still returns it afterwards, so a bind by tab-b below
+	// proves the release came from the SSE event rather than from tab-a's
+	// next poll reconciling the listing.
+	st.sseEvents <- `{"type":"session.deleted","properties":{"sessionID":"ses_d"}}`
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE watch trigger")
+	}
+
+	indB, err := plug.Poll(context.Background(), tabplugin.TabContext{
+		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/d",
+	})
+	if err != nil {
+		t.Fatalf("Poll tab-b: %v", err)
+	}
+	if !strings.Contains(indB.Tooltip, "Doomed") {
+		t.Fatalf("expected tab-b to bind ses_d after SSE claim release, got %+v", indB)
+	}
+
+	cancel()
+	select {
+	case <-watchDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StartWatch did not exit after context cancel")
+	}
+}
+
 // Claims are released when a tab unbinds (OnTabUnbind) and when its session
 // disappears from the directory listing, so abandoned sessions do not stay
 // reserved forever.
