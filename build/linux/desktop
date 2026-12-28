@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=Kitsune Terminal
+Comment=Block-based terminal emulator
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/kitsune-terminal %u
+Terminal=false
+Type=Application
+Icon=kitsune-terminal
+Categories=Utility;
+StartupWMClass=kitsune-terminal
+
+ 
