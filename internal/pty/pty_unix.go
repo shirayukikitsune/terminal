@@ -19,6 +19,14 @@ type unixPTY struct {
 	ptmx   *os.File
 	mu     sync.Mutex
 	closed bool
+
+	// waitOnce guarantees exactly one cmd.Wait call no matter how many
+	// goroutines observe process exit (the manager's readLoop and Close's
+	// shutdown helper both call Wait). The first caller reaps the process;
+	// everyone else observes the stored result instead of racing a second
+	// wait on the same pid.
+	waitOnce sync.Once
+	waitErr  error
 }
 
 // Start launches a command attached to a new Unix pseudo-terminal.
@@ -81,8 +89,15 @@ func (p *unixPTY) Resize(size Size) error {
 	})
 }
 
+func (p *unixPTY) wait() error {
+	p.waitOnce.Do(func() {
+		p.waitErr = p.cmd.Wait()
+	})
+	return p.waitErr
+}
+
 func (p *unixPTY) Wait() error {
-	return p.cmd.Wait()
+	return p.wait()
 }
 
 func (p *unixPTY) PID() int {
@@ -126,7 +141,11 @@ func (p *unixPTY) Close() error {
 
 		done := make(chan struct{})
 		go func() {
-			_, _ = proc.Wait()
+			// Sole reaper for this process: wait() is single-flight, so
+			// readLoop's Wait() call observes the same stored result
+			// instead of racing a second wait on the same pid (which can
+			// swallow the real exit status and report exit code 0).
+			_ = p.wait()
 			close(done)
 		}()
 

@@ -15,6 +15,9 @@ const (
 )
 
 // UpdateFunc is called whenever a tab's indicator changes (or is cleared with nil).
+// It is invoked synchronously from inside the Coordinator (including while its
+// internal lock is held) and must never call back into the Coordinator — doing
+// so deadlocks.
 type UpdateFunc func(tabID string, indicator *TabIndicator)
 
 type tabBinding struct {
@@ -353,7 +356,12 @@ func (c *Coordinator) stopBindingLocked(b *tabBinding, emitClear bool) {
 		cancel()
 	}
 	if emitClear && hadIndicator && c.onUpdate != nil {
-		go c.onUpdate(tabID, nil)
+		// Emit the clear synchronously so it is always delivered BEFORE a
+		// replacement binding's first poll result: an async `go` here can
+		// land after the new indicator and blank it until the next poll
+		// tick. Safe under c.mu because onUpdate (the manager's indicator
+		// handler) never calls back into the Coordinator.
+		c.onUpdate(tabID, nil)
 	}
 }
 

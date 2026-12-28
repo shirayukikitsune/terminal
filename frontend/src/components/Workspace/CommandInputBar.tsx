@@ -52,7 +52,9 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
     return list;
   }, [tab.blocks]);
 
-  // Reset history/autocomplete when switching tabs.
+  // Reset history/autocomplete when switching tabs. Include isStarting so the
+  // starting -> idle transition refocuses the input (the initial focus attempt
+  // during "starting" is a no-op while the textarea is disabled).
   useEffect(() => {
     setHistoryIndex(-1);
     setSuggestions([]);
@@ -60,7 +62,7 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
     if (!isRunning && !isExited) {
       textareaRef.current?.focus();
     }
-  }, [tab.id, isRunning, isExited]);
+  }, [tab.id, isRunning, isExited, isStarting]);
 
   // Auto-grow textarea height smoothly up to 160px.
   useEffect(() => {

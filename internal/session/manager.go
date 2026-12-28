@@ -35,7 +35,18 @@ const (
 	ptyReadBufferBytes       = 32 * 1024
 	outputFlushInterval      = 2 * time.Millisecond
 	outputFlushChunkWS       = 64 * 1024
-	outputFlushChunkFallback = 2048 // Keeps JSON < Wails v3's 8192-byte inline limit even with \u001b expansion
+	outputFlushChunkFallback = 2048 // Fallback path raw chunk cap (see splitOutputChunks)
+
+	// Wails v3 splices event payloads up to maxInlineEventPayload bytes of
+	// marshalled JSON directly into the webview eval; anything larger is
+	// parked and fetched over HTTP (one extra round-trip per event, see
+	// wails v3 event_payload_store.go). Fallback chunks must therefore keep
+	// their FULL event JSON under this limit even under worst-case escaping.
+	wailsInlineEventLimit = 8192
+	// Envelope margin for the event wrapper, field names, and tab/block ids.
+	ptyEventEnvelopeOverhead = 512
+	// Worst-case budget for the JSON string encoding of one chunk's Data field.
+	wailsEventJSONBudget = wailsInlineEventLimit - ptyEventEnvelopeOverhead
 )
 
 // Emitter dispatches real-time events to the frontend (Wails v3 app.Event.Emit).
@@ -1002,7 +1013,7 @@ func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
 	for {
 		n, err := proc.Read(buf)
 		if n > 0 {
-			m.handleChunk(rt, buf[:n])
+			m.handleChunk(rt, gen, buf[:n])
 		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
@@ -1067,38 +1078,51 @@ func (m *Manager) readLoop(rt *tabRuntime, proc pty.PTY, gen uint64) {
 	m.emit(EventTabUpdated, tabEv)
 }
 
-func (m *Manager) handleChunk(rt *tabRuntime, chunk []byte) {
+// handleChunk feeds one PTY read to the VT scanner and dispatches the decoded
+// events. gen identifies the shell session the bytes came from; chunks from a
+// shell that RestartTab replaced are dropped wholesale so their OSC markers
+// never touch the fresh runtime state (e.g. a stale 133;A must not close the
+// new session's readyCh).
+func (m *Manager) handleChunk(rt *tabRuntime, gen uint64, chunk []byte) {
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	events := rt.scanner.Feed(chunk)
 	rt.mu.Unlock()
 
 	for _, ev := range events {
 		switch ev.Kind {
 		case vt.EventOutput:
-			m.handleOutput(rt, ev.Data)
+			m.handleOutput(rt, gen, ev.Data)
 		case vt.EventPromptStart:
-			m.handlePromptStart(rt)
+			m.handlePromptStart(rt, gen)
 		case vt.EventCommandExecuted:
-			m.handleCommandExecuted(rt)
+			m.handleCommandExecuted(rt, gen)
 		case vt.EventCommandFinished:
-			m.handleCommandFinished(rt, ev.ExitCode)
+			m.handleCommandFinished(rt, gen, ev.ExitCode)
 		case vt.EventCWD:
-			m.handleCWD(rt, ev.CWD)
+			m.handleCWD(rt, gen, ev.CWD)
 		case vt.EventAltScreen:
-			m.handleAltScreen(rt, ev.AltScreen)
+			m.handleAltScreen(rt, gen, ev.AltScreen)
 		case vt.EventTitle:
-			m.handleTitle(rt, ev.Title)
+			m.handleTitle(rt, gen, ev.Title)
 		}
 	}
 }
 
-func (m *Manager) handleOutput(rt *tabRuntime, data []byte) {
+func (m *Manager) handleOutput(rt *tabRuntime, gen uint64, data []byte) {
 	if len(data) == 0 {
 		return
 	}
 
 	var immediateFlush bool
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.activeBlock == nil {
 		// Idle shell output (prompt redraws, startup noise) is ignored.
 		rt.mu.Unlock()
@@ -1203,8 +1227,8 @@ func (m *Manager) flushBatchMode(rt *tabRuntime, final bool) {
 
 	// Fallback to Wails Events when no WebSocket client is connected.
 	// Hold back any incomplete trailing UTF-8 sequence (unless final flush) and
-	// chunk below 2 KB raw so JSON (\x1b -> \u001b) stays safely under Wails v3's
-	// 8192-byte inline event threshold.
+	// chunk so each event's marshalled JSON stays below Wails v3's inline
+	// limit even when escape-heavy TUI output inflates the encoding.
 	if !final {
 		var carry []byte
 		raw, carry = splitTrailingIncompleteUTF8(raw)
@@ -1213,17 +1237,12 @@ func (m *Manager) flushBatchMode(rt *tabRuntime, final bool) {
 		}
 	}
 
-	for len(raw) > 0 {
-		end := len(raw)
-		if end > outputFlushChunkFallback {
-			end = utf8ChunkBoundary(raw, outputFlushChunkFallback)
-		}
+	for _, seg := range splitOutputChunks(raw, outputFlushChunkFallback, wailsEventJSONBudget) {
 		m.emit(EventPtyOutput, PtyOutputEvent{
 			TabID:   tabID,
 			BlockID: blockID,
-			Data:    sanitizeUTF8(string(raw[:end])),
+			Data:    sanitizeUTF8(string(seg)),
 		})
-		raw = raw[end:]
 	}
 }
 
@@ -1246,23 +1265,68 @@ func splitTrailingIncompleteUTF8(b []byte) (complete, carry []byte) {
 	return b, nil
 }
 
-// utf8ChunkBoundary returns the largest split point <= limit that does not cut
-// inside a multi-byte UTF-8 sequence.
-func utf8ChunkBoundary(b []byte, limit int) int {
-	if limit >= len(b) {
-		return len(b)
+// jsonByteExpansion returns the worst-case number of JSON string bytes that
+// encoding a single raw byte produces (Go's encoding/json escapes control
+// characters as \u00XX and HTML-escapes <, >, & by default; DEL is not
+// escaped). Used to size fallback event chunks under the Wails inline limit.
+func jsonByteExpansion(b byte) int {
+	switch {
+	case b < 0x20:
+		return 6 // \u00XX (or 2-byte \n/\r/\t; 6 is the safe bound)
+	case b == '"' || b == '\\':
+		return 2 // \" or \\
+	case b == '<' || b == '>' || b == '&':
+		return 6 // \u003c-style HTML escaping
+	default:
+		return 1
 	}
-	i := limit
-	for i > 0 && i > limit-utf8.UTFMax && !utf8.RuneStart(b[i]) {
-		i--
-	}
-	if i == 0 {
-		return limit
-	}
-	return i
 }
-func (m *Manager) handlePromptStart(rt *tabRuntime) {
+
+// splitOutputChunks splits data into segments that are at most maxRaw bytes
+// and whose worst-case JSON string encoding fits within jsonBudget bytes.
+// Split points never fall inside a multi-byte UTF-8 sequence; an invalid byte
+// is budgeted as its post-sanitization replacement (U+FFFD, 3 bytes).
+func splitOutputChunks(data []byte, maxRaw, jsonBudget int) [][]byte {
+	if len(data) == 0 {
+		return nil
+	}
+	var chunks [][]byte
+	start, cost := 0, 0
+	i := 0
+	for i < len(data) {
+		r, size := utf8.DecodeRune(data[i:])
+		runeCost := 3
+		if !(r == utf8.RuneError && size == 1) {
+			runeCost = 0
+			for j := 0; j < size; j++ {
+				runeCost += jsonByteExpansion(data[i+j])
+			}
+		}
+
+		// Cut before this rune when the raw cap or the JSON budget would be
+		// exceeded; i is always a rune boundary, so segments never split a
+		// UTF-8 sequence. A single rune larger than both caps (impossible
+		// with the constants above) becomes its own segment.
+		if i > start && (i+size-start > maxRaw || cost+runeCost > jsonBudget) {
+			chunks = append(chunks, data[start:i])
+			start = i
+			cost = 0
+		}
+		cost += runeCost
+		i += size
+	}
+	if start < len(data) {
+		chunks = append(chunks, data[start:])
+	}
+	return chunks
+}
+
+func (m *Manager) handlePromptStart(rt *tabRuntime, gen uint64) {
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	firstReady := !rt.shellReady
 	if firstReady {
 		rt.shellReady = true
@@ -1281,8 +1345,12 @@ func (m *Manager) handlePromptStart(rt *tabRuntime) {
 	}
 }
 
-func (m *Manager) handleCommandExecuted(rt *tabRuntime) {
+func (m *Manager) handleCommandExecuted(rt *tabRuntime, gen uint64) {
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.activeBlock == nil {
 		rt.mu.Unlock()
 		return
@@ -1301,12 +1369,19 @@ func (m *Manager) handleCommandExecuted(rt *tabRuntime) {
 	}
 }
 
-func (m *Manager) handleCommandFinished(rt *tabRuntime, exitCode int) {
+func (m *Manager) handleCommandFinished(rt *tabRuntime, gen uint64, exitCode int) {
+	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
+	rt.mu.Unlock()
+
 	// Flush any remaining live output before marking block finished.
 	m.flushBatchFinal(rt)
 
 	rt.mu.Lock()
-	if rt.activeBlock == nil {
+	if rt.generation != gen || rt.activeBlock == nil {
 		rt.mu.Unlock()
 		return
 	}
@@ -1359,11 +1434,15 @@ func (m *Manager) handleCommandFinished(rt *tabRuntime, exitCode int) {
 	m.emit(EventTabUpdated, tabEv)
 }
 
-func (m *Manager) handleCWD(rt *tabRuntime, cwd string) {
+func (m *Manager) handleCWD(rt *tabRuntime, gen uint64, cwd string) {
 	if cwd == "" {
 		return
 	}
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.tab.CWD == cwd {
 		rt.mu.Unlock()
 		return
@@ -1387,11 +1466,18 @@ func (m *Manager) handleCWD(rt *tabRuntime, cwd string) {
 	}
 }
 
-func (m *Manager) handleAltScreen(rt *tabRuntime, active bool) {
+func (m *Manager) handleAltScreen(rt *tabRuntime, gen uint64, active bool) {
+	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
+	rt.mu.Unlock()
+
 	m.flushBatch(rt)
 
 	rt.mu.Lock()
-	if rt.tab.AltScreen == active {
+	if rt.generation != gen || rt.tab.AltScreen == active {
 		rt.mu.Unlock()
 		return
 	}
@@ -1413,8 +1499,12 @@ func (m *Manager) handleAltScreen(rt *tabRuntime, active bool) {
 	}
 }
 
-func (m *Manager) handleTitle(rt *tabRuntime, title string) {
+func (m *Manager) handleTitle(rt *tabRuntime, gen uint64, title string) {
 	rt.mu.Lock()
+	if rt.generation != gen {
+		rt.mu.Unlock()
+		return
+	}
 	if rt.terminalTitle == title {
 		rt.mu.Unlock()
 		return

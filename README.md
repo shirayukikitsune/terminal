@@ -45,6 +45,19 @@ Kitsune invokes `command` with the tab context JSON on `stdin` (and `KITSUNE_*` 
 }
 ```
 
+### Known limitation: OpenCode tab correlation
+
+The built-in OpenCode plugin maps each tab to a session via (in order) an
+explicit `--session`/`-s` flag, the tab's working directory plus OSC 0/2
+terminal-title match, the currently active session, or the most recently
+updated session in that directory. When **two tabs run OpenCode in the same
+directory with no distinguishing terminal title**, both fall through to the
+last two heuristics and bind to the *same* session, showing duplicated
+indicators, subagent counts, and usage on both tabs. Launching with an
+explicit session id (`opencode --session <id>`) avoids this. See the
+`resolveSession` doc comment in `internal/tabplugin/opencode/plugin.go` for
+the full ladder and planned disambiguation strategies.
+
 ## Development
 
 Ensure Go 1.26+, Node.js, and `wails3` are installed:

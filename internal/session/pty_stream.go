@@ -108,6 +108,10 @@ func (s *ptyStreamServer) HasClients() bool {
 }
 
 // BroadcastOutput sends a raw binary PTY output frame to all connected clients.
+// The send never blocks: a client whose write queue is full has stopped
+// draining (stalled renderer or dead connection) and is canceled instead —
+// the PTY read loop must not stall behind a slow consumer. The client
+// reconnects on its own and resyncs from the frontend replay buffer.
 // Returns true if delivered to at least one client.
 func (s *ptyStreamServer) BroadcastOutput(tabID, blockID string, data []byte) bool {
 	if s == nil || len(data) == 0 || s.clientCount.Load() == 0 {
@@ -135,7 +139,10 @@ func (s *ptyStreamServer) BroadcastOutput(tabID, blockID string, data []byte) bo
 		select {
 		case c.sendCh <- frame:
 			delivered = true
-		case <-c.ctx.Done():
+		default:
+			// Queue full: the writeLoop is stuck on this client. Drop it so
+			// output delivery (and the PTY read loop behind it) never blocks.
+			c.cancel()
 		}
 	}
 	return delivered

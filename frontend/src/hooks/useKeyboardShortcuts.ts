@@ -4,7 +4,6 @@ import { useTerminalStore } from "../store/terminalStore";
 export function useKeyboardShortcuts(): void {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      const isMod = e.metaKey || (e.ctrlKey && e.shiftKey);
       if (!e.metaKey) return;
 
       const state = useTerminalStore.getState();
@@ -53,7 +52,7 @@ export function useKeyboardShortcuts(): void {
       }
 
       // Cmd+Shift+[ or ]: Previous / next tab
-      if (isMod && (e.key === "[" || e.key === "{" || e.key === "]" || e.key === "}")) {
+      if (e.key === "[" || e.key === "{" || e.key === "]" || e.key === "}") {
         if (tabs.length < 2) return;
         e.preventDefault();
         const curIdx = tabs.findIndex((t) => t.id === activeTabId);

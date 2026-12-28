@@ -225,6 +225,83 @@ func TestCoordinatorWatchPluginLifecycle(t *testing.T) {
 	}
 }
 
+func TestCoordinatorPluginSwitchClearsBeforeNewIndicator(t *testing.T) {
+	pluginA := &stubPlugin{
+		id:           "alpha",
+		program:      "alpha",
+		pollInterval: 10 * time.Second,
+		pollFn: func(_ context.Context, _ tabplugin.TabContext) (*tabplugin.TabIndicator, error) {
+			return &tabplugin.TabIndicator{PluginID: "alpha", Summary: "A"}, nil
+		},
+	}
+	pluginB := &stubPlugin{
+		id:           "beta",
+		program:      "beta",
+		pollInterval: 10 * time.Second,
+		pollFn: func(_ context.Context, _ tabplugin.TabContext) (*tabplugin.TabIndicator, error) {
+			return &tabplugin.TabIndicator{PluginID: "beta", Summary: "B"}, nil
+		},
+	}
+
+	var mu sync.Mutex
+	var seq []*tabplugin.TabIndicator
+	notify := make(chan struct{}, 8)
+	coord := tabplugin.NewCoordinator([]tabplugin.Plugin{pluginA, pluginB}, func(_ string, ind *tabplugin.TabIndicator) {
+		mu.Lock()
+		seq = append(seq, ind)
+		mu.Unlock()
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
+	})
+	defer coord.Close()
+
+	waitFor := func(n int) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			mu.Lock()
+			count := len(seq)
+			mu.Unlock()
+			if count >= n {
+				return
+			}
+			select {
+			case <-notify:
+			case <-deadline:
+				t.Fatalf("timed out waiting for %d updates, got %d", n, count)
+			}
+		}
+	}
+
+	// Bind the tab to plugin A and wait for its indicator.
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t1", Program: "alpha"})
+	waitFor(1)
+
+	// Rebind the tab to plugin B.
+	coord.UpdateTab(tabplugin.TabContext{TabID: "t1", Program: "beta"})
+	waitFor(3) // A's clear, then B's first indicator.
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seq) < 3 {
+		t.Fatalf("expected [A-indicator, clear, B-indicator], got %d updates", len(seq))
+	}
+	if seq[1] != nil {
+		t.Fatalf("expected nil clear at position 1, got %+v", seq[1])
+	}
+	if seq[2] == nil || seq[2].PluginID != "beta" || seq[2].Summary != "B" {
+		t.Fatalf("expected beta indicator at position 2, got %+v", seq[2])
+	}
+	// A late clear would blank the fresh indicator until the next poll tick.
+	for i := 3; i < len(seq); i++ {
+		if seq[i] == nil {
+			t.Fatalf("unexpected clear after the new indicator at position %d", i)
+		}
+	}
+}
+
 func TestExternalScriptPluginLoadAndOverride(t *testing.T) {
 	dir := t.TempDir()
 

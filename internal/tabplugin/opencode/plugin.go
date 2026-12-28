@@ -484,6 +484,33 @@ func (p *Plugin) fetchActiveSessions(ctx context.Context, cfg *serviceConfig) (m
 	return active, nil
 }
 
+// resolveSession maps a tab to the OpenCode root session it is running.
+//
+// Resolution ladder (first hit wins):
+//  1. An explicit --session/-s flag on the tab's command line (authoritative).
+//  2. Sessions located in the tab's working directory — raw path first, then
+//     the symlink-resolved path — filtered to root sessions (ParentID empty;
+//     subagents never match directly).
+//  3. Within those roots: an OSC 0/2 terminal-title match (exact, then
+//     prefix/contains, to survive truncated titles).
+//  4. Otherwise the currently active root session in that directory.
+//  5. Otherwise the most recently updated root session (API sorts newest
+//     first).
+//
+// KNOWN LIMITATION (tracked for future work): when two tabs run OpenCode in
+// the SAME directory and neither has a distinguishing terminal title (e.g.
+// two fresh instances on the landing screen, or sessions with identical
+// titles), both fall through to steps 4/5 and bind to the SAME root session,
+// so both tabs display duplicated indicators, subagent counts, and usage
+// until their titles diverge. Step 1 avoids this whenever the user launches
+// with an explicit session id.
+//
+// Future disambiguation strategies (not implemented):
+//   - correlate a session's creation time with the tab's command StartedAt;
+//   - use the tab's foreground PGID (TabContext.ForegroundPGID) to identify
+//     which opencode process each tab actually hosts;
+//   - remember which session.created SSE events arrive while a specific tab's
+//     command is starting, and prefer those candidates for that tab.
 func (p *Plugin) resolveSession(
 	ctx context.Context,
 	cfg *serviceConfig,
