@@ -5,6 +5,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"kitsune.com.br/terminal/internal/tabplugin"
 	"kitsune.com.br/terminal/internal/vt"
 )
 
@@ -109,5 +110,56 @@ func TestSplitOutputChunks(t *testing.T) {
 				t.Fatal("segments must reassemble to the original input")
 			}
 		})
+	}
+}
+
+// TestHandlePluginIndicatorAppliesSuggestedTitle covers the plugin-suggested
+// dynamic title contract: adopted while the tab has no custom name, updated
+// as the session title evolves, and never overriding a user-defined name.
+func TestHandlePluginIndicatorAppliesSuggestedTitle(t *testing.T) {
+	m := &Manager{tabs: map[string]*tabRuntime{}}
+	rt := &tabRuntime{
+		tab: Tab{ID: "tab-t", Title: "opencode", Program: "opencode", CWD: "/work", Status: TabStatusRunning},
+	}
+	rt.activeBlock = &Block{ID: "blk-1", Status: BlockStatusRunning}
+	m.tabs["tab-t"] = rt
+
+	m.handlePluginIndicator("tab-t", &tabplugin.TabIndicator{
+		PluginID:       "opencode",
+		SuggestedTitle: "Custom tab title tooltips",
+	})
+	rt.mu.Lock()
+	title, custom := rt.tab.Title, rt.tab.CustomTitle
+	rt.mu.Unlock()
+	if title != "Custom tab title tooltips" || custom {
+		t.Fatalf("expected suggested title adopted with custom=false, got %q custom=%v", title, custom)
+	}
+
+	// Session titles evolve; a later suggestion renames the tab again.
+	m.handlePluginIndicator("tab-t", &tabplugin.TabIndicator{
+		PluginID:       "opencode",
+		SuggestedTitle: "Refactor toolbar",
+	})
+	rt.mu.Lock()
+	title = rt.tab.Title
+	rt.mu.Unlock()
+	if title != "Refactor toolbar" {
+		t.Fatalf("expected evolved suggested title, got %q", title)
+	}
+
+	// A user-defined name always wins over plugin suggestions.
+	rt.mu.Lock()
+	rt.tab.CustomTitle = true
+	rt.mu.Unlock()
+	m.handlePluginIndicator("tab-t", &tabplugin.TabIndicator{
+		PluginID:       "opencode",
+		SuggestedTitle: "Must be ignored",
+		Tooltip:        "OpenCode\nStatus: Working",
+	})
+	rt.mu.Lock()
+	title, custom = rt.tab.Title, rt.tab.CustomTitle
+	rt.mu.Unlock()
+	if title != "Refactor toolbar" || !custom {
+		t.Fatalf("custom title must not be overridden, got %q custom=%v", title, custom)
 	}
 }

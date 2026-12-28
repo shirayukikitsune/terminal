@@ -73,5 +73,12 @@ export interface TabIndicator {
     "badges"?: IndicatorBadge[] | null;
     "collapsedBadge"?: string;
     "tooltip"?: string;
+
+    /**
+     * SuggestedTitle optionally offers a dynamic tab title (e.g. the OpenCode
+     * session name). The session manager adopts it only while the tab has no
+     * user-defined custom title.
+     */
+    "suggestedTitle"?: string;
     "updatedAt": number;
 }

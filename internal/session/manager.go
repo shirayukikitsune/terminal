@@ -200,7 +200,26 @@ func (m *Manager) handlePluginIndicator(tabID string, ind *tabplugin.TabIndicato
 		return
 	}
 	rt.tab.Indicator = ind.Clone()
+
+	// Adopt a plugin-suggested dynamic title (e.g. the OpenCode session name)
+	// unless the user named this tab themselves.
+	var titleEv *TabUpdatedEvent
+	if ind != nil &&
+		ind.SuggestedTitle != "" &&
+		!rt.tab.CustomTitle &&
+		ind.SuggestedTitle != rt.tab.Title {
+		rt.tab.Title = ind.SuggestedTitle
+		ev := makeTabUpdatedEvent(rt.tab)
+		titleEv = &ev
+	}
 	rt.mu.Unlock()
+
+	if titleEv != nil {
+		if m.store != nil {
+			_ = m.store.UpdateTabTitle(tabID, titleEv.Title, false)
+		}
+		m.emit(EventTabUpdated, *titleEv)
+	}
 
 	m.emit(EventTabIndicator, TabIndicatorEvent{
 		TabID:     tabID,
@@ -514,12 +533,23 @@ func (m *Manager) RenameTab(tabID, title string) error {
 	newTitle := rt.tab.Title
 	isCustom := rt.tab.CustomTitle
 	ev := makeTabUpdatedEvent(rt.tab)
+	// Refresh plugin context so plugins react to the custom-title flag (e.g.
+	// OpenCode revealing the session name in its tooltip instead of as the
+	// tab title).
+	var pluginCtx tabplugin.TabContext
+	hasActive := rt.activeBlock != nil
+	if hasActive {
+		pluginCtx = makePluginContextLocked(rt)
+	}
 	rt.mu.Unlock()
 
 	if m.store != nil {
 		_ = m.store.UpdateTabTitle(tabID, newTitle, isCustom)
 	}
 	m.emit(EventTabUpdated, ev)
+	if m.plugins != nil && hasActive {
+		m.plugins.UpdateTab(pluginCtx)
+	}
 	return nil
 }
 
@@ -1529,6 +1559,7 @@ func makePluginContextLocked(rt *tabRuntime) tabplugin.TabContext {
 		CWD:           rt.tab.CWD,
 		TerminalTitle: rt.terminalTitle,
 		AltScreen:     rt.tab.AltScreen,
+		CustomTitle:   rt.tab.CustomTitle,
 	}
 	if rt.activeBlock != nil {
 		ctx.Command = rt.activeBlock.Command

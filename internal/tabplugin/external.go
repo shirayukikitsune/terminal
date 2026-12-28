@@ -275,6 +275,7 @@ func (p *externalPlugin) Poll(ctx context.Context, tab TabContext) (*TabIndicato
 		"KITSUNE_SHELL_PID="+strconv.Itoa(tab.ShellPID),
 		"KITSUNE_FG_PGID="+strconv.Itoa(tab.ForegroundPGID),
 		"KITSUNE_TERMINAL_TITLE="+tab.TerminalTitle,
+		"KITSUNE_TAB_CUSTOM_TITLE="+strconv.FormatBool(tab.CustomTitle),
 	)
 
 	var stdout limitedBuffer

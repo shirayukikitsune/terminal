@@ -259,6 +259,7 @@ func (p *Plugin) Poll(ctx context.Context, tab tabplugin.TabContext) (*tabplugin
 		totalOut,
 		totalReason,
 		totalCacheRead,
+		tab.CustomTitle,
 	), nil
 }
 
@@ -813,6 +814,7 @@ func buildIndicator(
 	totalOut int64,
 	totalReason int64,
 	totalCacheRead int64,
+	customTabTitle bool,
 ) *tabplugin.TabIndicator {
 	attentionCount := permCount + formCount
 	working := rootActive || len(runningSubagents) > 0
@@ -932,12 +934,16 @@ func buildIndicator(
 		collapsedBadge = strconv.Itoa(len(runningSubagents))
 	}
 
+	sessionTitle := strings.TrimSpace(root.Title)
+
 	var tipLines []string
-	header := "OpenCode"
-	if t := strings.TrimSpace(root.Title); t != "" {
-		header += " — " + t
+	tipLines = append(tipLines, "OpenCode")
+	// Without a custom tab title the session name becomes the tab title
+	// itself (see SuggestedTitle below), so only spell it out here when the
+	// user named the tab and it would otherwise be invisible.
+	if sessionTitle != "" && customTabTitle {
+		tipLines = append(tipLines, "Session: "+sessionTitle)
 	}
-	tipLines = append(tipLines, header)
 	tipLines = append(tipLines, "Status: "+summary)
 	if len(runningSubagents) > 0 || len(allChildren) > 0 {
 		tipLines = append(tipLines, fmt.Sprintf("Subagents: %d active (%d total)", len(runningSubagents), len(allChildren)))
@@ -950,7 +956,7 @@ func buildIndicator(
 		if root.Model.ID != "" {
 			parts = append(parts, root.Model.ID)
 		}
-		tipLines = append(tipLines, "Session: "+strings.Join(parts, " · "))
+		tipLines = append(tipLines, "Agent: "+strings.Join(parts, " · "))
 	}
 	if usageDetail != "" {
 		tipLines = append(tipLines, usageDetail)
@@ -963,6 +969,7 @@ func buildIndicator(
 		Badges:         badges,
 		CollapsedBadge: collapsedBadge,
 		Tooltip:        strings.Join(tipLines, "\n"),
+		SuggestedTitle: sessionTitle,
 		UpdatedAt:      time.Now().UnixMilli(),
 	}
 }

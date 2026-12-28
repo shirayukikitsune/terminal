@@ -213,6 +213,15 @@ func TestOpenCodePluginWorkingSubagentsAndCost(t *testing.T) {
 	}
 }
 
+// boundSession reports whether the indicator is bound to the session with the
+// given title. With a dynamic tab title the session name surfaces as
+// SuggestedTitle; with a custom tab title it stays in the tooltip's
+// "Session:" line.
+func boundSession(ind *tabplugin.TabIndicator, title string) bool {
+	return ind.SuggestedTitle == title ||
+		strings.Contains(ind.Tooltip, "Session: "+title)
+}
+
 func TestOpenCodePluginAttentionAndTitleCorrelation(t *testing.T) {
 	st := &mockOpenCodeState{
 		active: map[string]string{
@@ -438,11 +447,11 @@ func TestOpenCodePluginStickyClaimAndPartitioning(t *testing.T) {
 		return ind
 	}
 
-	if indA := poll("tab-a"); !strings.Contains(indA.Tooltip, "Second") {
-		t.Fatalf("expected tab-a to bind ses_new, got %+v", indA.Tooltip)
+	if indA := poll("tab-a"); !boundSession(indA, "Second") {
+		t.Fatalf("expected tab-a to bind ses_new, got %+v", indA)
 	}
-	if indB := poll("tab-b"); !strings.Contains(indB.Tooltip, "First") {
-		t.Fatalf("expected tab-b to bind ses_old (partitioned), got %+v", indB.Tooltip)
+	if indB := poll("tab-b"); !boundSession(indB, "First") {
+		t.Fatalf("expected tab-b to bind ses_old (partitioned), got %+v", indB)
 	}
 
 	// A newer session appears in the directory; tab-a must stay on ses_new.
@@ -452,11 +461,11 @@ func TestOpenCodePluginStickyClaimAndPartitioning(t *testing.T) {
 	}, st.sessions...)
 	st.mu.Unlock()
 
-	if indA := poll("tab-a"); !strings.Contains(indA.Tooltip, "Second") {
-		t.Fatalf("expected tab-a to keep ses_new (sticky claim), got %+v", indA.Tooltip)
+	if indA := poll("tab-a"); !boundSession(indA, "Second") {
+		t.Fatalf("expected tab-a to keep ses_new (sticky claim), got %+v", indA)
 	}
-	if indC := poll("tab-c"); !strings.Contains(indC.Tooltip, "Third") {
-		t.Fatalf("expected tab-c to bind the new ses_newer, got %+v", indC.Tooltip)
+	if indC := poll("tab-c"); !boundSession(indC, "Third") {
+		t.Fatalf("expected tab-c to bind the new ses_newer, got %+v", indC)
 	}
 }
 
@@ -491,7 +500,7 @@ func TestOpenCodePluginTitleMatchSharesClaimedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll tab-b: %v", err)
 	}
-	if indB.State != tabplugin.IndicatorStateWorking || !strings.Contains(indB.Tooltip, "Shared build") {
+	if indB.State != tabplugin.IndicatorStateWorking || !boundSession(indB, "Shared build") {
 		t.Fatalf("expected tab-b to display the shared session, got %+v", indB)
 	}
 
@@ -502,7 +511,7 @@ func TestOpenCodePluginTitleMatchSharesClaimedSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll tab-a again: %v", err)
 	}
-	if !strings.Contains(indA2.Tooltip, "Shared build") {
+	if !boundSession(indA2, "Shared build") {
 		t.Fatalf("expected tab-a to stay bound after tab-b's title match, got %+v", indA2)
 	}
 }
@@ -525,7 +534,7 @@ func TestOpenCodePluginSSESessionDeletedReleasesClaim(t *testing.T) {
 	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
 		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/d",
 	})
-	if err != nil || !strings.Contains(indA.Tooltip, "Doomed") {
+	if err != nil || !boundSession(indA, "Doomed") {
 		t.Fatalf("expected tab-a to bind ses_d, got (%+v, %v)", indA, err)
 	}
 
@@ -560,7 +569,7 @@ func TestOpenCodePluginSSESessionDeletedReleasesClaim(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Poll tab-b: %v", err)
 	}
-	if !strings.Contains(indB.Tooltip, "Doomed") {
+	if !boundSession(indB, "Doomed") {
 		t.Fatalf("expected tab-b to bind ses_d after SSE claim release, got %+v", indB)
 	}
 
@@ -589,7 +598,7 @@ func TestOpenCodePluginClaimReleaseOnUnbindAndVanish(t *testing.T) {
 	indA, err := plug.Poll(context.Background(), tabplugin.TabContext{
 		TabID: "tab-a", Program: "opencode", Command: "opencode", CWD: "/work/w",
 	})
-	if err != nil || !strings.Contains(indA.Tooltip, "Solo") {
+	if err != nil || !boundSession(indA, "Solo") {
 		t.Fatalf("expected tab-a to bind ses_solo, got (%+v, %v)", indA, err)
 	}
 
@@ -599,7 +608,7 @@ func TestOpenCodePluginClaimReleaseOnUnbindAndVanish(t *testing.T) {
 	indB, err := plug.Poll(context.Background(), tabplugin.TabContext{
 		TabID: "tab-b", Program: "opencode", Command: "opencode", CWD: "/work/w",
 	})
-	if err != nil || !strings.Contains(indB.Tooltip, "Solo") {
+	if err != nil || !boundSession(indB, "Solo") {
 		t.Fatalf("expected tab-b to bind ses_solo after unbind release, got (%+v, %v)", indB, err)
 	}
 
@@ -616,5 +625,53 @@ func TestOpenCodePluginClaimReleaseOnUnbindAndVanish(t *testing.T) {
 	}
 	if indB2.Summary != "Ready" {
 		t.Fatalf("expected tab-b to show Ready after its session vanished, got %+v", indB2)
+	}
+}
+
+func TestOpenCodePluginSuggestedTitle(t *testing.T) {
+	st := &mockOpenCodeState{
+		sessions: []map[string]any{
+			{
+				"id":       "ses_t",
+				"title":    "Custom tab title tooltips",
+				"cost":     0.05,
+				"location": map[string]any{"directory": "/work/proj"},
+			},
+		},
+		sseEvents: make(chan string, 8),
+	}
+	_, svcPath := startMockOpenCodeServer(t, "secret", st)
+	plug := opencode.NewWithServicePath(svcPath)
+
+	dynamic := tabplugin.TabContext{
+		TabID: "tab-t", Program: "opencode", Command: "opencode", CWD: "/work/proj",
+	}
+
+	// Dynamic tab title: the session name is offered as the tab title and
+	// kept out of the tooltip so it is not shown twice.
+	ind, err := plug.Poll(context.Background(), dynamic)
+	if err != nil {
+		t.Fatalf("Poll: %v", err)
+	}
+	if ind.SuggestedTitle != "Custom tab title tooltips" {
+		t.Fatalf("suggestedTitle=%q, want the session title", ind.SuggestedTitle)
+	}
+	if strings.Contains(ind.Tooltip, "Session:") {
+		t.Fatalf("tooltip must omit the session line for dynamic titles, got %q", ind.Tooltip)
+	}
+
+	// Custom tab title: the manager will not adopt the suggestion, so the
+	// session name must stay visible in the tooltip.
+	named := dynamic
+	named.CustomTitle = true
+	ind2, err := plug.Poll(context.Background(), named)
+	if err != nil {
+		t.Fatalf("Poll named: %v", err)
+	}
+	if ind2.SuggestedTitle != "Custom tab title tooltips" {
+		t.Fatalf("suggestedTitle=%q, want the session title still offered", ind2.SuggestedTitle)
+	}
+	if !strings.Contains(ind2.Tooltip, "Session: Custom tab title tooltips") {
+		t.Fatalf("tooltip must include the session line for custom titles, got %q", ind2.Tooltip)
 	}
 }

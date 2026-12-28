@@ -42,7 +42,11 @@ type TabIndicator struct {
 	Badges         []IndicatorBadge `json:"badges,omitempty"`
 	CollapsedBadge string           `json:"collapsedBadge,omitempty"`
 	Tooltip        string           `json:"tooltip,omitempty"`
-	UpdatedAt      int64            `json:"updatedAt"`
+	// SuggestedTitle optionally offers a dynamic tab title (e.g. the OpenCode
+	// session name). The session manager adopts it only while the tab has no
+	// user-defined custom title.
+	SuggestedTitle string `json:"suggestedTitle,omitempty"`
+	UpdatedAt      int64  `json:"updatedAt"`
 }
 
 // TabContext describes the running command and runtime environment of a tab passed to plugins.
@@ -56,6 +60,10 @@ type TabContext struct {
 	TerminalTitle  string `json:"terminalTitle"`
 	AltScreen      bool   `json:"altScreen"`
 	StartedAt      int64  `json:"startedAt"`
+	// CustomTitle reports whether the user named this tab themselves; plugins
+	// use it to decide whether to offer a dynamic title (and whether to spell
+	// the session name out in the tooltip instead).
+	CustomTitle bool `json:"customTitle"`
 }
 
 // PluginInfo describes a registered built-in or external tab plugin.
@@ -94,6 +102,7 @@ func (ind *TabIndicator) EqualContent(other *TabIndicator) bool {
 		ind.Summary != other.Summary ||
 		ind.CollapsedBadge != other.CollapsedBadge ||
 		ind.Tooltip != other.Tooltip ||
+		ind.SuggestedTitle != other.SuggestedTitle ||
 		len(ind.Badges) != len(other.Badges) {
 		return false
 	}
