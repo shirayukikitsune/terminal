@@ -65,13 +65,40 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
     }
   }, [tab.id, isRunning, isExited, isStarting]);
 
-  // Auto-grow textarea height smoothly up to 160px.
-  useEffect(() => {
+  // Auto-grow textarea height smoothly up to 160px. The scrollbar stays
+  // hidden unless the content genuinely exceeds the cap — fractional
+  // line-heights (13.5px * 1.625) can make scrollHeight round down and
+  // overflow by a sub-pixel, which would otherwise flash a scrollbar inside
+  // the input card.
+  const resizeTextarea = () => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    const contentHeight = el.scrollHeight;
+    el.style.height = `${Math.min(contentHeight, 160)}px`;
+    el.style.overflowY = contentHeight > 160 ? "auto" : "hidden";
+  };
+
+  useEffect(() => {
+    resizeTextarea();
   }, [draft]);
+
+  // Re-measure when the textarea's width changes (window resize, sidebar
+  // collapse/expand): re-wrapped lines change the content height, and a stale
+  // inline height would overflow and show a scrollbar. Guarding on width
+  // keeps our own height writes from re-triggering the observer.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    let lastWidth = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === lastWidth) return;
+      lastWidth = el.clientWidth;
+      resizeTextarea();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const applySuggestion = (s: PathSuggestion) => {
     const el = textareaRef.current;
@@ -326,14 +353,14 @@ export function CommandInputBar({ tab }: CommandInputBarProps) {
             autoComplete="off"
             autoCorrect="off"
             autoCapitalize="off"
-            className="flex-1 bg-transparent text-[13.5px] font-mono text-slate-100 placeholder:text-slate-500 outline-none resize-none leading-relaxed max-h-40"
+            className="flex-1 min-w-0 bg-transparent text-[13.5px] font-mono text-slate-100 placeholder:text-slate-500 outline-none resize-none leading-relaxed max-h-40"
           />
           <Tooltip content="Run command (Enter)" placement="top">
             <button
               type="button"
               disabled={!draft.trim() || isStarting}
               onClick={submit}
-              className="p-1.5 rounded-lg bg-orange-500/90 hover:bg-orange-400 disabled:bg-white/[0.06] disabled:text-slate-600 text-slate-950 transition-colors shrink-0"
+              className="p-1 rounded-lg bg-orange-500/90 hover:bg-orange-400 disabled:bg-white/[0.06] disabled:text-slate-600 text-slate-950 transition-colors shrink-0"
             >
               <CornerDownLeft className="w-3.5 h-3.5" />
             </button>
