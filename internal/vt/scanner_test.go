@@ -119,3 +119,44 @@ func TestScannerOSC0AndOSC2Title(t *testing.T) {
 		t.Fatalf("output=%q, want raw bytes preserved %q", out.String(), string(input))
 	}
 }
+
+func TestScannerTracksPrivateModes(t *testing.T) {
+	sc := NewScanner()
+	// Modes split across Feed boundaries, batched params, sub-params,
+	// untracked modes, and non-private CSI must all be handled.
+	sc.Feed([]byte("txt\x1b[?1049h\x1b[?1"))
+	sc.Feed([]byte("000;1006h\x1b[?25l\x1b[?12;2026h\x1b[38;2;10;20;30m\x1b[?2004l"))
+
+	modes := sc.Modes()
+	want := map[string]bool{
+		"1049": true,
+		"1000": true,
+		"1006": true,
+		"25":   false,
+		"2004": false,
+	}
+	if len(modes) != len(want) {
+		t.Fatalf("modes=%v, want exactly %v", modes, want)
+	}
+	for k, v := range want {
+		if got, ok := modes[k]; !ok || got != v {
+			t.Fatalf("mode %s=%v, want %v (modes=%v)", k, got, v, modes)
+		}
+	}
+
+	// Later writes win; untracked modes stay untracked.
+	sc.Feed([]byte("\x1b[?1000l\x1b[?7727h"))
+	modes = sc.Modes()
+	if modes["1000"] {
+		t.Fatalf("1000 should be reset, modes=%v", modes)
+	}
+	if _, tracked := modes["7727"]; tracked {
+		t.Fatalf("untracked mode 7727 must not be recorded, modes=%v", modes)
+	}
+
+	// Reset forgets everything.
+	sc.ResetModes()
+	if len(sc.Modes()) != 0 {
+		t.Fatalf("ResetModes must clear tracked modes, got %v", sc.Modes())
+	}
+}

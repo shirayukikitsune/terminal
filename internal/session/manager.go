@@ -38,6 +38,19 @@ const (
 	outputFlushChunkWS       = 64 * 1024
 	outputFlushChunkFallback = 2048 // Fallback path raw chunk cap (see splitOutputChunks)
 
+	// A same-size resize arriving this long (ms) after a block started marks
+	// a fresh terminal re-attaching to a long-running block after a frontend
+	// reload — not a normal block start, whose first resize lands within
+	// milliseconds of block creation. See Manager.Resize.
+	reattachResyncMinAgeMs int64 = 750
+
+	// Dwell time of the intermediate one-column-narrower size during a
+	// reattach resync nudge: long enough for full-screen apps to process the
+	// first genuine size change and repaint (rapid-fire same-size flips can
+	// wedge some TUI render loops, e.g. opencode/opentui), short enough to
+	// read as a brief shimmer rather than a layout change.
+	reattachNudgeDwellMs = 200 * time.Millisecond
+
 	// Wails v3 splices event payloads up to maxInlineEventPayload bytes of
 	// marshalled JSON directly into the webview eval; anything larger is
 	// parked and fetched over HTTP (one extra round-trip per event, see
@@ -669,6 +682,9 @@ func (m *Manager) RunCommand(tabID, command string) (Block, error) {
 	rt.pendingBuf.Reset()
 	rt.outputBuf.Reset()
 	rt.batchBuf.Reset()
+	// Every block mounts a brand-new xterm with default modes; forget the
+	// mode state tracked for the previous block's terminal.
+	rt.scanner.ResetModes()
 	rt.batchBlockID = block.ID
 	rt.tab.Status = TabStatusRunning
 	rt.tab.Program = extractExecutableName(trimmed)
@@ -760,15 +776,106 @@ func (m *Manager) Resize(tabID string, rows, cols int) error {
 		return err
 	}
 	sz := pty.Size{Rows: uint16(rows), Cols: uint16(cols)}
+
 	rt.mu.Lock()
+	// A same-size resize for a block that has been running for a while means
+	// a brand-new xterm re-attached after a window reload: the previous
+	// terminal's screen and private-mode state died with the page, and the
+	// kernel delivers no SIGWINCH for an unchanged size, so full-screen TUI
+	// apps would never repaint and the restored screen stays blank.
+	resync := rt.activeBlock != nil && rt.proc != nil &&
+		rt.size.Rows == sz.Rows && rt.size.Cols == sz.Cols &&
+		time.Now().UnixMilli()-rt.activeBlock.StartedAt > reattachResyncMinAgeMs
 	rt.size = sz
 	proc := rt.proc
+	blockID := ""
+	var prologue []byte
+	if resync {
+		blockID = rt.activeBlock.ID
+		prologue = modeRestorePrologue(rt.scanner.Modes())
+	}
 	rt.mu.Unlock()
 
-	if proc != nil {
+	if proc == nil {
+		return nil
+	}
+
+	if resync {
+		// 1) Re-apply the private ANSI modes the running app had set
+		//    (alternate buffer, mouse reporting, application cursor keys, ...)
+		//    so its repaint below lands in the right buffer with input modes
+		//    intact.
+		m.deliverRawOutput(tabID, blockID, prologue)
+		// 2) Force the SIGWINCH the kernel would suppress for an unchanged
+		//    size. The nudge is delivered as two sequential REAL resizes —
+		//    shift one column, dwell briefly so the app processes that
+		//    genuine size change and repaints, then restore — because
+		//    flipping the size back immediately produces two back-to-back
+		//    SIGWINCHes with no net change, which wedges some TUI render
+		//    loops (observed with opencode/opentui: the renderer freezes
+		//    silently). Apps without a SIGWINCH handler (the default
+		//    disposition) ignore both changes.
+		nudgeCols := sz.Cols - 1
+		if nudgeCols < 1 {
+			nudgeCols = sz.Cols + 1
+		}
+		if err := proc.Resize(pty.Size{Rows: sz.Rows, Cols: nudgeCols}); err != nil {
+			return proc.Resize(sz)
+		}
+		time.Sleep(reattachNudgeDwellMs)
 		return proc.Resize(sz)
 	}
-	return nil
+	return proc.Resize(sz)
+}
+
+// deliverRawOutput sends synthesized terminal output for a running block to
+// the frontend over the binary stream (or the Wails event fallback), without
+// touching the block's output buffers or the VT scanner.
+func (m *Manager) deliverRawOutput(tabID, blockID string, raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
+	if m.stream != nil && m.stream.BroadcastOutput(tabID, blockID, raw) {
+		return
+	}
+	for _, seg := range splitOutputChunks(raw, outputFlushChunkFallback, wailsEventJSONBudget) {
+		m.emit(EventPtyOutput, PtyOutputEvent{
+			TabID:   tabID,
+			BlockID: blockID,
+			Data:    sanitizeUTF8(string(seg)),
+		})
+	}
+}
+
+// modeRestorePrologue synthesizes ANSI control sequences that re-apply the
+// last-known private modes onto a freshly attached terminal, which otherwise
+// starts in default modes. Set and reset modes are each batched into one
+// CSI sequence with deterministically ordered parameters.
+func modeRestorePrologue(modes map[string]bool) []byte {
+	if len(modes) == 0 {
+		return nil
+	}
+	var set, reset []string
+	for p, on := range modes {
+		if on {
+			set = append(set, p)
+		} else {
+			reset = append(reset, p)
+		}
+	}
+	var out []byte
+	appendCSI := func(params []string, final byte) {
+		if len(params) == 0 {
+			return
+		}
+		sort.Strings(params)
+		out = append(out, 0x1b, '[', '?')
+		out = append(out, strings.Join(params, ";")...)
+		out = append(out, final)
+	}
+	appendCSI(set, 'h')
+	appendCSI(reset, 'l')
+	return out
 }
 
 // ToggleBlockCollapsed sets or toggles a single block's collapsed state and persists it.

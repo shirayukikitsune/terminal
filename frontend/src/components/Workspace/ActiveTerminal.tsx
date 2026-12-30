@@ -237,6 +237,16 @@ export const ActiveTerminal = memo(function ActiveTerminal({
     entryRef.current = entry;
     const term = entry.term;
 
+    // A terminal created while the block is already fullscreen must live in
+    // the alternate buffer from the very start: after a window reload the
+    // running app never re-sends its ESC[?1049h, so without this its
+    // forced repaint would be painted into the normal buffer. (The backend
+    // also re-delivers the tracked modes; this guarantees the buffer is
+    // right regardless of delivery ordering.)
+    if (fullscreen && entry.lastSize.rows === 0) {
+      term.write("\x1b[?1049h");
+    }
+
     const syncSize = () => {
       try {
         entry.fitAddon.fit();

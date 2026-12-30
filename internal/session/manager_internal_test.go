@@ -2,9 +2,13 @@ package session
 
 import (
 	"bytes"
+	"io"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 
+	"kitsune.com.br/terminal/internal/pty"
 	"kitsune.com.br/terminal/internal/tabplugin"
 	"kitsune.com.br/terminal/internal/vt"
 )
@@ -179,5 +183,148 @@ func TestHandlePluginIndicatorAppliesSuggestedTitle(t *testing.T) {
 	rt.mu.Unlock()
 	if title != "opencode" {
 		t.Fatalf("empty suggestion must revert the dynamic title to the app name, got %q", title)
+	}
+}
+
+// fakeResizePTY records Resize calls without a real pseudo-terminal.
+type fakeResizePTY struct {
+	mu     sync.Mutex
+	sizes  []pty.Size
+	closed bool
+}
+
+func (f *fakeResizePTY) Read(b []byte) (int, error)  { return 0, io.EOF }
+func (f *fakeResizePTY) Write(b []byte) (int, error) { return len(b), nil }
+func (f *fakeResizePTY) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed = true
+	return nil
+}
+func (f *fakeResizePTY) Resize(size pty.Size) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sizes = append(f.sizes, size)
+	return nil
+}
+func (f *fakeResizePTY) Wait() error         { return nil }
+func (f *fakeResizePTY) PID() int            { return 0 }
+func (f *fakeResizePTY) ForegroundPGID() int { return 0 }
+
+func (f *fakeResizePTY) resized() []pty.Size {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]pty.Size(nil), f.sizes...)
+}
+
+// captureEmitter records emitted events for resync assertions.
+type captureEmitter struct {
+	mu     sync.Mutex
+	events []emittedTestEvent
+}
+
+type emittedTestEvent struct {
+	name string
+	data any
+}
+
+func (e *captureEmitter) Emit(name string, data any) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.events = append(e.events, emittedTestEvent{name: name, data: data})
+}
+
+func (e *captureEmitter) ptyOutputData() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var out string
+	for _, ev := range e.events {
+		if ev.name == EventPtyOutput {
+			out += ev.data.(PtyOutputEvent).Data
+		}
+	}
+	return out
+}
+
+// newResyncTestManager builds a Manager whose tab hosts a long-running block
+// on a fake PTY with the given scanner-fed mode bytes and block age.
+func newResyncTestManager(t *testing.T, emitter *captureEmitter, modeBytes string, ageMs int64) (*Manager, string, *fakeResizePTY) {
+	t.Helper()
+	proc := &fakeResizePTY{}
+	sc := vt.NewScanner()
+	sc.Feed([]byte(modeBytes))
+	rt := &tabRuntime{
+		tab:     Tab{ID: "tab-resync", Status: TabStatusRunning},
+		size:    pty.Size{Rows: 30, Cols: 100},
+		scanner: sc,
+		proc:    proc,
+	}
+	rt.activeBlock = &Block{
+		ID:        "blk-resync",
+		Status:    BlockStatusRunning,
+		StartedAt: time.Now().UnixMilli() - ageMs,
+	}
+	m := &Manager{
+		tabs:    map[string]*tabRuntime{"tab-resync": rt},
+		emitter: emitter,
+	}
+	return m, "tab-resync", proc
+}
+
+// TestResizeResyncAfterReload covers the window-reload recovery contract: a
+// same-size resize for a long-running block must re-deliver the tracked
+// private modes to the fresh terminal and force a SIGWINCH via a one-column
+// nudge so full-screen apps repaint. Normal same-size resizes (fresh blocks)
+// and real size changes must not resync.
+func TestResizeResyncAfterReload(t *testing.T) {
+	emitter := &captureEmitter{}
+	modes := "before\x1b[?1049h\x1b[?1000;1006h\x1b[?25l\x1b[?2004l"
+	m, tabID, proc := newResyncTestManager(t, emitter, modes, 10_000)
+
+	if err := m.Resize(tabID, 30, 100); err != nil {
+		t.Fatalf("resize: %v", err)
+	}
+
+	// Modes re-applied: batched set/reset CSI in deterministic param order.
+	if got, want := emitter.ptyOutputData(), "\x1b[?1000;1006;1049h\x1b[?2004;25l"; got != want {
+		t.Fatalf("resync prologue=%q, want %q", got, want)
+	}
+
+	// SIGWINCH nudge: one column off, then back to the requested size.
+	resized := proc.resized()
+	if len(resized) != 2 || resized[0].Cols != 99 || resized[1].Cols != 100 ||
+		resized[0].Rows != 30 || resized[1].Rows != 30 {
+		t.Fatalf("expected nudge [30x99, 30x100], got %v", resized)
+	}
+}
+
+// TestResizeResyncSkippedForFreshBlocksAndRealResizes guards the false
+// positives: a same-size resize for a just-started block (normal mount) and
+// a genuine size change both go through the plain single-resize path.
+func TestResizeResyncSkippedForFreshBlocksAndRealResizes(t *testing.T) {
+	// Fresh block, same size: plain no-op resize, no prologue, no nudge.
+	emitter := &captureEmitter{}
+	m, tabID, proc := newResyncTestManager(t, emitter, "\x1b[?1049h", 0)
+	if err := m.Resize(tabID, 30, 100); err != nil {
+		t.Fatalf("resize: %v", err)
+	}
+	if got := emitter.ptyOutputData(); got != "" {
+		t.Fatalf("fresh block must not resync, got prologue %q", got)
+	}
+	if resized := proc.resized(); len(resized) != 1 {
+		t.Fatalf("fresh block same-size resize must be a single call, got %v", resized)
+	}
+
+	// Long-running block, different size: real resize, no prologue, no nudge.
+	emitter2 := &captureEmitter{}
+	m2, tabID2, proc2 := newResyncTestManager(t, emitter2, "\x1b[?1049h", 10_000)
+	if err := m2.Resize(tabID2, 40, 120); err != nil {
+		t.Fatalf("resize: %v", err)
+	}
+	if got := emitter2.ptyOutputData(); got != "" {
+		t.Fatalf("real size change must not resync, got prologue %q", got)
+	}
+	if resized := proc2.resized(); len(resized) != 1 || resized[0].Rows != 40 || resized[0].Cols != 120 {
+		t.Fatalf("real resize must be a single call, got %v", resized)
 	}
 }

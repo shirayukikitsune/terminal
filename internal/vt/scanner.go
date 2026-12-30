@@ -51,6 +51,11 @@ const (
 type Scanner struct {
 	state scanState
 	buf   []byte
+	// modes holds the last-known state of tracked private ANSI modes
+	// (CSI ? ... h/l). It is not part of the emitted event stream: the
+	// session manager reads it to restore modes onto a fresh terminal that
+	// re-attaches mid-block after a frontend reload.
+	modes map[string]bool
 }
 
 // NewScanner creates a stateful VT/OSC stream scanner.
@@ -58,6 +63,7 @@ func NewScanner() *Scanner {
 	return &Scanner{
 		state: stateNormal,
 		buf:   make([]byte, 0, 256),
+		modes: make(map[string]bool),
 	}
 }
 
@@ -147,6 +153,7 @@ func (s *Scanner) Feed(chunk []byte) []Event {
 			// CSI final byte is in 0x40..0x7E
 			if b >= 0x40 && b <= 0x7e {
 				altEv, hasAlt := detectAltScreenCSI(s.buf)
+				s.recordPrivateModes(s.buf)
 				if hasAlt {
 					flushOutput()
 				}
@@ -170,6 +177,63 @@ func (s *Scanner) Feed(chunk []byte) []Event {
 
 	flushOutput()
 	return events
+}
+
+// reattachRelevantModes lists private ANSI modes whose state a re-attached
+// terminal must inherit from the previous one: alternate screen buffers,
+// mouse reporting and encodings, application cursor keys, focus reporting,
+// bracketed paste, and cursor visibility.
+var reattachRelevantModes = map[string]struct{}{
+	"1":    {}, // DECCKM application cursor keys
+	"25":   {}, // DECTCEM cursor visible
+	"47":   {}, // alternate screen
+	"1000": {}, // mouse tracking, vt200
+	"1002": {}, // mouse tracking, button-event
+	"1003": {}, // mouse tracking, any-event
+	"1004": {}, // focus reporting
+	"1005": {}, // mouse encoding, utf8
+	"1006": {}, // mouse encoding, SGR
+	"1015": {}, // mouse encoding, urxvt
+	"1047": {}, // alternate screen
+	"1049": {}, // alternate screen + cursor save
+	"2004": {}, // bracketed paste
+}
+
+// recordPrivateModes updates the tracked mode state from a completed CSI
+// sequence of the form ESC [ ? p1;p2;... h/l. Modes outside the tracked set
+// are ignored; their sequences still pass through to the terminal untouched.
+func (s *Scanner) recordPrivateModes(seq []byte) {
+	if len(seq) < 3 || seq[0] != '?' {
+		return
+	}
+	final := seq[len(seq)-1]
+	if final != 'h' && final != 'l' {
+		return
+	}
+	set := final == 'h'
+	for _, p := range strings.Split(string(seq[1:len(seq)-1]), ";") {
+		if i := strings.IndexByte(p, ':'); i >= 0 {
+			p = p[:i] // drop sub-parameters (e.g. 1006:2)
+		}
+		if _, tracked := reattachRelevantModes[p]; tracked {
+			s.modes[p] = set
+		}
+	}
+}
+
+// Modes returns a copy of the last-known state of tracked private modes.
+func (s *Scanner) Modes() map[string]bool {
+	cp := make(map[string]bool, len(s.modes))
+	for k, v := range s.modes {
+		cp[k] = v
+	}
+	return cp
+}
+
+// ResetModes forgets all tracked private mode state. Called when a fresh
+// terminal with default modes attaches (e.g. a new command block).
+func (s *Scanner) ResetModes() {
+	clear(s.modes)
 }
 
 func (s *Scanner) handleOSC(payload []byte, terminatedWithST bool, out *[]byte, flushOutput func(), events *[]Event) {
